@@ -1,3 +1,5 @@
+#[path = "truekeys.rs"]
+mod truekeys;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -68,6 +70,11 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let embedded_truekeys = std::env::var("LARP_INPUT_BACKEND").as_deref() == Ok("truekeys");
+    let truekeys_imports = if embedded_truekeys {
+        truekeys::validate(&original, exe)?;
+        truekeys::import_directory(&original)?
+    } else { [0, 0] };
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
@@ -182,13 +189,17 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if embedded_truekeys {
+        // Hooks are placed after import binding, before any title thread runs.
+        unsafe { truekeys::start(image.base(), truekeys_imports)?; }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
     #[cfg(windows)]
     let _display_awake = KeepDisplayAwake::begin();
-    {
+    if !embedded_truekeys {
         use crate::prompt_switch::{self, Selection};
         use larp_game::prompts::{Style, hook::Looks};
         let mode = match prompt_switch::selection(std::env::var("LARP_PROMPTS").ok().as_deref()) {
@@ -209,8 +220,8 @@ pub fn run(
                 Err(refused) => println!("prompts        live button prompts: {refused}"),
             }
         }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    larp_hle::modules::gameinput::install_dualsense_triggers();
     if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
         // SAFETY: the recognized title image is mapped and has not started yet.
         let events = unsafe { larp_hle::scriptevents::install(&image) };
@@ -370,7 +381,7 @@ pub fn run(
     crate::spawn_spot::install(&hash, image.base(), &deferred_mods);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mapmouse::install(image.base()) };
+    if !embedded_truekeys { unsafe { larp_hle::mapmouse::install(image.base()) }; }
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -381,10 +392,10 @@ pub fn run(
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mousehook::install(image.base()) };
+    if !embedded_truekeys { unsafe { larp_hle::mousehook::install(image.base()) }; }
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    if !embedded_truekeys { unsafe { larp_hle::vehicle::install(&hash, image.base()) }; }
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };

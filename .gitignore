@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 
+
+# Local TrueKeys build assets; never commit binary payloads.
+/vendor/truekeys/assets/

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+truekeys-runtime = { path = "../../vendor/truekeys/crates/runtime", features = ["embedded"] }
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
