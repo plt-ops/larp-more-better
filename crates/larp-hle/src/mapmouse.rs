@@ -1185,6 +1185,21 @@ pub(crate) fn pad() -> MapPad {
     pad
 }
 
+/// Correct only the virtual UI's reticle coordinates. This does not install
+/// mouse, camera, pan, zoom or button hooks, so another input backend can own them.
+///
+/// # Safety
+/// `base` is the mapped supported image and no title thread runs yet.
+pub unsafe fn install_presentation(base: usize) {
+    let reticle = unsafe { install_virtual_hud_reticle(base) };
+    if reticle
+        && bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
+        && let Err(e) = unsafe { callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) }
+    {
+        tracing::warn!(error = %e, "virtual HUD: map destructor hook not placed");
+    }
+}
+
 /// Places the map hooks when the image is build 1.0.2.1.
 ///
 /// # Safety
@@ -1192,16 +1207,12 @@ pub(crate) fn pad() -> MapPad {
 /// hook's prologue is checked inside the image first, so another build
 /// gets no hook.
 pub unsafe fn install(base: usize) {
-    let reticle = unsafe { install_virtual_hud_reticle(base) };
     if !*ON {
-        if reticle
-            && bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
-            && let Err(e) = unsafe { callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) }
-        {
-            tracing::warn!(error = %e, "virtual HUD: map destructor hook not placed");
-        }
+        // The display correction is also needed without LMB mouse controls.
+        unsafe { install_presentation(base) };
         return;
     }
+    unsafe { install_virtual_hud_reticle(base) };
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
         || !bytes_match(base, MAP_BIND_INPUT, &MAP_BIND_PROLOGUE)
         || !bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
@@ -1333,6 +1344,11 @@ mod tests {
         assert_eq!(map_stage_to_canvas([0.0, 0.0], (5160, 2160)), [-660.0, 0.0]);
         assert_eq!(map_stage_to_canvas([3840.0, 1080.0], (7680, 2160)), [1920.0, 1080.0]);
         assert_eq!(map_stage_to_canvas([1920.0, 1080.0], (3840, 2160)), [1920.0, 1080.0]);
+        // The title's movie canvas remains centered at 1920 even when its
+        // interface dimensions span a native 5120x2160 display.
+        assert_eq!(map_stage_to_canvas([0.0, 1080.0], (5120, 2160)), [-640.0, 1080.0]);
+        assert_eq!(map_stage_to_canvas([2560.0, 1080.0], (5120, 2160)), [1920.0, 1080.0]);
+        assert_eq!(map_stage_to_canvas([5120.0, 1080.0], (5120, 2160)), [4480.0, 1080.0]);
     }
 
     fn ring(x: i32, y: i32, output: (u32, u32), stage: (u32, u32)) -> [f32; 2] {
@@ -1372,6 +1388,8 @@ mod tests {
         for (output, stage, points) in [
             ((5120, 1440), (3840, 2160), [(1280, 0), (1920, 360), (3840, 1440)]),
             ((3440, 1440), (3840, 2160), [(440, 0), (1000, 900), (3000, 1440)]),
+            ((5120, 2160), (5120, 2160), [(0, 0), (2560, 1080), (5120, 2160)]),
+            ((5120, 2160), (3840, 2160), [(640, 0), (2560, 1080), (4480, 2160)]),
             ((5120, 1440), (7680, 2160), [(0, 0), (1280, 990), (5120, 1440)]),
             ((3440, 1440), (5160, 2160), [(0, 0), (440, 720), (3440, 1440)]),
             ((1920, 1200), (3840, 2160), [(0, 60), (960, 600), (1920, 1140)]),
