@@ -1181,7 +1181,7 @@ impl Hub {
             let in_play = !blocked && !script::host_input_isolated() && mouse::game_window_focused()
                 && crate::mousehook::pause_state() == larp_ingame_ui::GamePauseState::Playing;
             if pad_camera::poll(camera_bind, connections, raw_pads, grips, in_play) {
-                crate::settings::toggle_first_person();
+                crate::settings::toggle_first_person_session();
             }
         }
         #[cfg(windows)]

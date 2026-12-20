@@ -217,6 +217,13 @@ pub fn set_vignette_off(off: bool) {
     }
 }
 
+/// Whether `shader_hash` is one of the 12 `PS_Composite*_97148495` variants and
+/// the runtime screen vignette setting is currently off (`<= 0.001`).
+#[inline]
+pub(crate) fn composite_vignette_off(shader_hash: &str) -> bool {
+    vignette_strength() <= 0.001 && COMPOSITE_VARIANTS.contains(&shader_hash)
+}
+
 /// Composite variants with both vignette masks. The HDR output helpers are separate.
 pub(crate) const COMPOSITE_VARIANTS: &[&str] = &[
     "04162eaed327d750",

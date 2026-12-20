@@ -148,7 +148,8 @@ rows! {
         MotionBlur => "Motion Blur",
         DepthOfField => "Depth of Field",
         HeatHaze => "Heat Haze",
-        Vignette => "Vignette",
+        Vignette => "Vignette (Dark Edges)",
+        AimVignette => "Aim & Speed Vignette",
     }
     Advanced {
         DlssPreset => "DLSS Model Preset",
@@ -634,7 +635,7 @@ mod tests {
         assert_eq!(ids, native);
         for (tab, expected) in [
             (DISPLAY_TAB, 9),
-            (GRAPHICS_TAB, 20),
+            (GRAPHICS_TAB, 21),
             (CONTROLS_TAB, 9),
             (UI_TAB, 1),
         ] {
@@ -653,7 +654,7 @@ mod tests {
         register_text().unwrap();
         let captions: usize = ROWS.iter().filter(|row| row.control() == Control::Choice)
             .map(|row| row.option_count() as usize).sum();
-        assert_eq!(seen.len(), 396 + captions);
+        assert_eq!(seen.len(), 401 + captions);
     }
 
     #[test]
@@ -747,7 +748,7 @@ mod tests {
             ]
         );
         assert_eq!(labels(Group::Quality), ["Texture Detail", "Ray Tracing Quality", "Ultra Ray-Traced GI"]);
-        assert_eq!(labels(Group::PostProcessing), ["Motion Blur", "Depth of Field", "Heat Haze", "Vignette"]);
+        assert_eq!(labels(Group::PostProcessing), ["Motion Blur", "Depth of Field", "Heat Haze", "Vignette (Dark Edges)", "Aim & Speed Vignette"]);
         assert_eq!(
             labels(Group::Advanced),
             [

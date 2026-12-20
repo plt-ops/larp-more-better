@@ -376,6 +376,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::spawn_spot::install(&hash, image.base(), &deferred_mods);

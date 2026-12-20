@@ -1943,16 +1943,99 @@ fn apply_scalar_options_from(
     }
 }
 
-#[cfg_attr(test, allow(dead_code))]
-fn reload_from_disk_texts(
+/// Returns true only for keys that represent actual key/button bindings
+/// (never scalar control options or unrelated `lmb.toml` sections).
+fn is_recognized_binding_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    CONTROLS
+        .iter()
+        .chain(HIDDEN_BINDS)
+        .any(|m| m.key == k || m.aliases.contains(&k.as_str()))
+        || matches!(
+            k.as_str(),
+            "input_veh_handbrake"
+                | "input_veh_horn"
+                | "input_veh_headlight_next"
+                | "flightthrottleup"
+                | "flightthrottledown"
+                | "flightyawleft"
+                | "flightyawright"
+                | "flightpitchdown"
+                | "flightpitchup"
+                | "flightrollleft"
+                | "flightrollright"
+                | "flightfire"
+                | "flightgear"
+        )
+}
+
+/// Returns true for any `[controls.bindings]` key that parses into a recognized
+/// binding: either a canonical/alias binding key or a mapped Rockstar `INPUT_*`
+/// action (which normalizes onto a recognized binding key and survives save).
+fn is_lmb_binding_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    is_recognized_binding_key(&k)
+        || (k.starts_with("input_")
+            && (map_rockstar_input_action(&k, true).is_some()
+                || map_rockstar_input_action(&k, false).is_some()))
+}
+
+fn parse_lmb_controls_doc(
+    doc: &crate::settings::lmb_config::LmbDocument,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let (lmb_controls, lmb_bindings) = crate::settings::lmb_config::read_controls_entries(doc);
+    let pseudo_bindings: String = lmb_bindings
+        .iter()
+        .filter(|(k, _)| is_lmb_binding_key(k))
+        .map(|(k, v)| format!("{k} = {v}\n"))
+        .collect();
+    let bindings_entries = parse_bindings_ini_entries(&pseudo_bindings);
+    let controls_entries: HashMap<String, String> = lmb_controls.into_iter().collect();
+    (bindings_entries, controls_entries)
+}
+
+fn parse_lmb_controls(toml_text: &str) -> (HashMap<String, String>, HashMap<String, String>) {
+    let doc = crate::settings::lmb_config::LmbDocument::parse(toml_text);
+    parse_lmb_controls_doc(&doc)
+}
+
+/// Deterministic snapshot of only the `[controls]` and `[controls.bindings]`
+/// portions of `lmb.toml`, so edits to `[graphics]`, `[display]`, `[ui]`, or
+/// `[meta]` produce an identical fingerprint and become a zero-work no-op.
+fn lmb_controls_fingerprint(toml_text: &str) -> String {
+    let doc = crate::settings::lmb_config::LmbDocument::parse(toml_text);
+    let (controls, bindings) = crate::settings::lmb_config::read_controls_entries(&doc);
+    let mut out = String::new();
+    for (k, v) in controls {
+        out.push_str("c:");
+        out.push_str(&k);
+        out.push('=');
+        out.push_str(&v);
+        out.push('\n');
+    }
+    for (k, v) in bindings {
+        if is_lmb_binding_key(&k) {
+            out.push_str("b:");
+            out.push_str(&k);
+            out.push('=');
+            out.push_str(&v);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Applies parsed `(bindings_entries, controls_entries)` into `LiveStore` and
+/// returns `(newly_disabled, new_partial_trigger_level)` without touching
+/// process-wide atomics (allowing isolated unit tests).
+fn apply_reload_entries(
     s: &mut LiveStore,
-    bindings_text: Option<&str>,
-    controls_text: Option<&str>,
-) {
-    let b_entries = bindings_text.map(parse_bindings_ini_entries).unwrap_or_default();
-    let c_entries = controls_text.map(parse_ini_text).unwrap_or_default();
-    let mut merged = merge_bindings_and_controls(&b_entries, &c_entries);
-    s.raw_text = controls_text.unwrap_or_default().to_owned();
+    b_entries: &HashMap<String, String>,
+    c_entries: &HashMap<String, String>,
+    raw_text: &str,
+) -> (bool, Option<f32>) {
+    let mut merged = merge_bindings_and_controls(b_entries, c_entries);
+    s.raw_text = raw_text.to_owned();
     let was_enabled = s.enabled;
     s.enabled = controls_enabled(controls_mode(), &merged);
     s.invert_y = std::env::var("LARP_MOUSE_INVERT_Y").is_ok_and(|v| parse_on_off(&v));
@@ -1970,19 +2053,55 @@ fn reload_from_disk_texts(
         &mut s.vehicle_auto_center,
         &mut s.keyboard_driving,
     );
+    if let Some(named_profile) = merged.get("profile").and_then(|v| Profile::parse(v))
+        && !named_profile.preset().is_empty()
+    {
+        for &(k, v) in named_profile.preset() {
+            merged.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+        }
+    }
     let profile = infer_profile(&merged);
     merged = with_preset_additions(&merged, profile);
     let pressure = partial_trigger_level_from(&merged);
-    if pressure != partial_trigger_level_from(&s.entries) {
-        PARTIAL_TRIGGER_BITS.store(pressure.to_bits(), Ordering::Relaxed);
-    }
+    let pressure_changed = (pressure != partial_trigger_level_from(&s.entries)).then_some(pressure);
     s.profile = profile;
     s.bindings = Arc::new(build_bindings(&merged));
     s.entries = merged;
+    (was_enabled && !s.enabled, pressure_changed)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn reload_from_entries(
+    s: &mut LiveStore,
+    b_entries: &HashMap<String, String>,
+    c_entries: &HashMap<String, String>,
+    raw_text: &str,
+) {
+    let (newly_disabled, pressure_changed) = apply_reload_entries(s, b_entries, c_entries, raw_text);
+    if let Some(pressure) = pressure_changed {
+        PARTIAL_TRIGGER_BITS.store(pressure.to_bits(), Ordering::Relaxed);
+    }
     sync_atomics(s);
-    if was_enabled && !s.enabled {
+    if newly_disabled {
         clear_latched_input();
     }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn reload_from_disk_texts(
+    s: &mut LiveStore,
+    bindings_text: Option<&str>,
+    controls_text: Option<&str>,
+) {
+    let b_entries = bindings_text.map(parse_bindings_ini_entries).unwrap_or_default();
+    let c_entries = controls_text.map(parse_ini_text).unwrap_or_default();
+    reload_from_entries(s, &b_entries, &c_entries, controls_text.unwrap_or_default());
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn reload_from_lmb_text(s: &mut LiveStore, toml_text: Option<&str>) {
+    let (b_entries, c_entries) = toml_text.map(parse_lmb_controls).unwrap_or_default();
+    reload_from_entries(s, &b_entries, &c_entries, "");
 }
 
 #[cfg(not(test))]
@@ -1992,37 +2111,54 @@ fn spawn_binding_watcher() {
         let _ = std::thread::Builder::new()
             .name("larp-bindings-watch".into())
             .spawn(|| {
-                let (controls_path, bindings_path, init_disk, init_rev) = {
+                let (controls_path, bindings_path, is_lmb, init_disk, init_rev) = {
                     let s = store().lock().unwrap_or_else(|e| e.into_inner());
-                    let b_text = s.bindings_path.as_deref().and_then(read_controls);
+                    let is_lmb = crate::settings::lmb_config::active_path()
+                        .is_some_and(|p| p == s.path);
                     let c_text = read_controls(&s.path);
+                    let init_disk = if is_lmb {
+                        (None, c_text.as_deref().map(lmb_controls_fingerprint))
+                    } else {
+                        (s.bindings_path.as_deref().and_then(read_controls), c_text)
+                    };
                     (
                         s.path.clone(),
-                        s.bindings_path.clone(),
-                        (b_text, c_text),
+                        if is_lmb { None } else { s.bindings_path.clone() },
+                        is_lmb,
+                        init_disk,
                         CONFIG_REV.load(Ordering::Acquire),
                     )
                 };
                 let mut watch = BindingWatch::new(init_disk, init_rev);
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(500));
-                    let b_path = bindings_path
-                        .clone()
-                        .or_else(|| bindings_ini_candidates().into_iter().find(|p| p.is_file()));
-                    let disk = (
-                        b_path.as_deref().and_then(read_controls),
-                        read_controls(&controls_path),
-                    );
+                    let b_path = if is_lmb {
+                        None
+                    } else {
+                        bindings_path
+                            .clone()
+                            .or_else(|| bindings_ini_candidates().into_iter().find(|p| p.is_file()))
+                    };
+                    let raw_c = read_controls(&controls_path);
+                    let disk = if is_lmb {
+                        (None, raw_c.as_deref().map(lmb_controls_fingerprint))
+                    } else {
+                        (b_path.as_deref().and_then(read_controls), raw_c.clone())
+                    };
                     let rev = CONFIG_REV.load(Ordering::Acquire);
                     if let Some((b_text, c_text)) = watch.poll(disk, rev, Instant::now()) {
                         let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
                         if CONFIG_REV.load(Ordering::Acquire) != rev {
                             continue;
                         }
-                        if s.bindings_path.is_none() {
-                            s.bindings_path = b_path;
+                        if is_lmb {
+                            reload_from_lmb_text(&mut s, raw_c.as_deref());
+                        } else {
+                            if s.bindings_path.is_none() {
+                                s.bindings_path = b_path;
+                            }
+                            reload_from_disk_texts(&mut s, b_text.as_deref(), c_text.as_deref());
                         }
-                        reload_from_disk_texts(&mut s, b_text.as_deref(), c_text.as_deref());
                         watch.seen_rev = CONFIG_REV.load(Ordering::Acquire);
                         tracing::info!(
                             binds = s.bindings.buttons.len(),
@@ -2063,15 +2199,7 @@ fn store() -> &'static Mutex<LiveStore> {
         if let Some(lmb_path) = crate::settings::lmb_config::active_path() {
             tried.push(lmb_path.display().to_string());
             if let Ok(doc) = crate::settings::lmb_config::LmbDocument::load_file(&lmb_path) {
-                let (lmb_controls, lmb_bindings) = crate::settings::lmb_config::read_controls_entries(&doc);
-                let pseudo_bindings: String = lmb_bindings
-                    .iter()
-                    .map(|(k, v)| format!("{k} = {v}\n"))
-                    .collect();
-                bindings_entries = parse_bindings_ini_entries(&pseudo_bindings);
-                for (k, v) in lmb_controls {
-                    controls_entries.insert(k, v);
-                }
+                (bindings_entries, controls_entries) = parse_lmb_controls_doc(&doc);
                 loaded_path = Some(lmb_path.clone());
                 tracing::info!(
                     path = %lmb_path.display(),
@@ -2297,6 +2425,50 @@ fn load_config() -> Arc<Bindings> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_lmb_controls(
+    doc: &mut crate::settings::lmb_config::LmbDocument,
+    enabled: bool,
+    kb_driving: bool,
+    sens: f32,
+    invert_y: bool,
+    wheel_inv: bool,
+    auto_center: &str,
+    profile: &str,
+    entries: &HashMap<String, String>,
+) {
+    use crate::settings::lmb_config::{LmbValue, set_control_entry};
+    doc.set("controls", "kbm_enabled", LmbValue::Bool(enabled));
+    doc.set("controls", "keyboard_driving", LmbValue::Bool(kb_driving));
+    doc.set("controls", "sensitivity", LmbValue::Float(f64::from(sens)));
+    doc.set("controls", "invert_y", LmbValue::Bool(invert_y));
+    doc.set("controls", "wheel_invert", LmbValue::Bool(wheel_inv));
+    doc.set("controls", "vehicle_auto_center", LmbValue::Str(auto_center.to_owned()));
+    set_control_entry(doc, "preset", Some(profile));
+
+    // Strip any stale or previously corrupted non-binding keys from `[controls.bindings]`.
+    let stale: Vec<String> = doc
+        .section_entries("controls.bindings")
+        .into_iter()
+        .map(|(k, _)| k.to_owned())
+        .filter(|k| !is_recognized_binding_key(k) || !entries.contains_key(k.as_str()))
+        .collect();
+    for k in stale {
+        doc.remove("controls.bindings", &k);
+    }
+
+    let mut binding_keys: Vec<&String> = entries
+        .keys()
+        .filter(|k| is_recognized_binding_key(k))
+        .collect();
+    binding_keys.sort();
+    for k in binding_keys {
+        if let Some(v) = entries.get(k) {
+            doc.set("controls.bindings", k, LmbValue::Str(v.clone()));
+        }
+    }
+}
+
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     let (path, text, disabled, lmb_snapshot) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
@@ -2324,24 +2496,17 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     }
     let res = if let Some((lmb_path, enabled, kb_driving, sens, invert_y, wheel_inv, auto_center, profile, entries)) = lmb_snapshot {
         crate::settings::lmb_config::update_atomic(&lmb_path, |doc| {
-            use crate::settings::lmb_config::{LmbValue, set_control_entry};
-            doc.set("controls", "kbm_enabled", LmbValue::Bool(enabled));
-            doc.set("controls", "keyboard_driving", LmbValue::Bool(kb_driving));
-            doc.set("controls", "sensitivity", LmbValue::Float(f64::from(sens)));
-            doc.set("controls", "invert_y", LmbValue::Bool(invert_y));
-            doc.set("controls", "wheel_invert", LmbValue::Bool(wheel_inv));
-            doc.set("controls", "vehicle_auto_center", LmbValue::Str(auto_center.to_owned()));
-            set_control_entry(doc, "preset", Some(profile));
-            for (k, v) in &entries {
-                if !matches!(
-                    k.as_str(),
-                    "enabled" | "kbm_enabled" | "keyboard_driving" | "sensitivity" | "mouse_sensitivity"
-                        | "invert_y" | "wheel_invert" | "vehicle_auto_center" | "profile" | "preset"
-                        | "native_aim" | "menu_mouse" | "shift_sprint_toggle"
-                ) {
-                    doc.set("controls.bindings", k, LmbValue::Str(v.clone()));
-                }
-            }
+            write_lmb_controls(
+                doc,
+                enabled,
+                kb_driving,
+                sens,
+                invert_y,
+                wheel_inv,
+                auto_center,
+                profile,
+                &entries,
+            );
         })
         .map(|()| lmb_path)
         .map_err(|e| e.to_string())
@@ -6417,6 +6582,162 @@ Alias INPUT_SELECT_WEAPON_UNARMED = INPUT_0xE0C80020
         let f10_saved = (Some("X = G\n".to_owned()), Some("jump = K\n".to_owned()));
         assert!(watch.poll(f10_saved.clone(), 2, t0 + std::time::Duration::from_millis(950)).is_none());
         assert!(watch.poll(f10_saved, 2, t0 + std::time::Duration::from_millis(1400)).is_none());
+    }
+
+    #[test]
+    fn lmb_toml_watcher_ignores_non_control_edits_and_cleans_corrupted_bindings() {
+        use crate::settings::lmb_config::LmbDocument;
+
+        let initial_toml = r#"[meta]
+schema_version = 1
+console = "series-x"
+
+[display]
+resolution = "3440x1440"
+hdr = false
+
+[graphics]
+global_illumination_quality = "high"
+upscaler = "dlss"
+
+[ui]
+overlay_style = "quick"
+
+[controls]
+kbm_enabled = false
+keyboard_driving = true
+sensitivity = 1.5
+invert_y = false
+wheel_invert = false
+preset = "vodka"
+vehicle_auto_center = "off"
+
+[controls.bindings]
+global_illumination_quality = "\"high\""
+resolution = "\"3440x1440\""
+kbm_enabled = "false"
+"#;
+
+        let t0 = Instant::now();
+        let fp0 = lmb_controls_fingerprint(initial_toml);
+        let mut watch = BindingWatch::new((None, Some(fp0.clone())), 1);
+
+        // Editing [graphics], [display], or [ui] must be a complete watcher no-op.
+        let graphics_edited = initial_toml
+            .replace("global_illumination_quality = \"high\"", "global_illumination_quality = \"low\"")
+            .replace("hdr = false", "hdr = true")
+            .replace("overlay_style = \"quick\"", "overlay_style = \"classic\"");
+        let fp_gfx = lmb_controls_fingerprint(&graphics_edited);
+        assert_eq!(fp_gfx, fp0, "non-control lmb.toml edits must not change controls fingerprint");
+        assert!(watch.poll((None, Some(fp_gfx.clone())), 1, t0 + std::time::Duration::from_millis(50)).is_none());
+        assert!(watch.poll((None, Some(fp_gfx)), 1, t0 + std::time::Duration::from_millis(500)).is_none());
+
+        // Reloading from lmb.toml preserves kbm_enabled=false, preset=vodka, vehicle_auto_center=off
+        // and never ingests non-control or corrupted keys into LiveStore.
+        let mut live = LiveStore {
+            path: PathBuf::from("lmb.toml"),
+            bindings_path: None,
+            raw_text: String::new(),
+            entries: HashMap::new(),
+            bindings: Arc::new(default_bindings()),
+            sens: 1.0,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: false,
+            enabled: true,
+            profile: Profile::Modern,
+        };
+        let (b_entries, c_entries) = parse_lmb_controls(&graphics_edited);
+        let (newly_disabled, _) = apply_reload_entries(&mut live, &b_entries, &c_entries, "");
+        assert!(newly_disabled);
+        assert!(!live.enabled, "kbm_enabled = false must survive reload");
+        assert_eq!(live.profile, Profile::Vodka, "vodka preset must survive reload");
+        assert_eq!(live.vehicle_auto_center, AutoCenterMode::Off);
+        assert!(live.keyboard_driving);
+        assert!((live.sens - 1.5).abs() < 0.001);
+        assert!(!live.entries.contains_key("global_illumination_quality"));
+        assert!(!live.entries.contains_key("resolution"));
+        assert!(!live.entries.contains_key("schema_version"));
+        assert!(!live.entries.contains_key("kbm_enabled"));
+
+        // Saving through write_lmb_controls (mutate_and_save path) strips previously corrupted keys
+        // from [controls.bindings] and preserves all scalar control settings + other sections.
+        let mut doc = LmbDocument::parse(&graphics_edited);
+        write_lmb_controls(
+            &mut doc,
+            live.enabled,
+            live.keyboard_driving,
+            live.sens,
+            live.invert_y,
+            live.wheel_invert,
+            live.vehicle_auto_center.ini_value(),
+            live.profile.as_str(),
+            &live.entries,
+        );
+        let saved = LmbDocument::parse(&doc.serialize());
+        assert_eq!(saved.get_bool("controls", "kbm_enabled"), Some(false));
+        assert_eq!(saved.get_str("controls", "preset").as_deref(), Some("vodka"));
+        assert_eq!(saved.get_str("controls", "vehicle_auto_center").as_deref().and_then(AutoCenterMode::parse), Some(AutoCenterMode::Off));
+        assert_eq!(saved.get_str("display", "resolution").as_deref(), Some("3440x1440"));
+        assert_eq!(saved.get_str("graphics", "global_illumination_quality").as_deref(), Some("low"));
+        for (k, _) in saved.section_entries("controls.bindings") {
+            assert!(
+                is_recognized_binding_key(k),
+                "unexpected non-binding key `{k}` persisted to [controls.bindings]"
+            );
+        }
+        assert!(saved.get_str("controls.bindings", "global_illumination_quality").is_none());
+        assert!(saved.get_str("controls.bindings", "resolution").is_none());
+        assert!(saved.get_str("controls.bindings", "kbm_enabled").is_none());
+
+        // External edit to [controls] (switching to custom + rebinding jump = K) triggers watcher
+        // after SETTLE and round-trips cleanly.
+        let custom_toml = r#"[meta]
+schema_version = 1
+
+[controls]
+kbm_enabled = false
+preset = "custom"
+vehicle_auto_center = "off"
+
+[controls.bindings]
+jump = "K"
+input_reload = "H"
+input_veh_accelerate = "U"
+input_unknown_bogus = "J"
+"#;
+        let fp_custom = lmb_controls_fingerprint(custom_toml);
+        assert_ne!(fp_custom, fp0);
+        assert!(watch.poll((None, Some(fp_custom.clone())), 1, t0 + std::time::Duration::from_millis(600)).is_none());
+        assert!(watch.poll((None, Some(fp_custom.clone())), 1, t0 + std::time::Duration::from_millis(950)).is_some());
+
+        let (b2, c2) = parse_lmb_controls(custom_toml);
+        let _ = apply_reload_entries(&mut live, &b2, &c2, "");
+        assert!(!live.enabled);
+        assert_eq!(live.profile, Profile::Custom);
+        assert_eq!(live.vehicle_auto_center, AutoCenterMode::Off);
+        assert_eq!(live.entries.get("jump").map(String::as_str), Some("K"));
+        assert!(live.bindings.buttons.iter().any(|&(vk, bit)| vk == b'K' && bit == X));
+
+        let mut doc2 = LmbDocument::parse(custom_toml);
+        write_lmb_controls(
+            &mut doc2,
+            live.enabled,
+            live.keyboard_driving,
+            live.sens,
+            live.invert_y,
+            live.wheel_invert,
+            live.vehicle_auto_center.ini_value(),
+            live.profile.as_str(),
+            &live.entries,
+        );
+        let saved2 = LmbDocument::parse(&doc2.serialize());
+        assert_eq!(saved2.get_str("controls.bindings", "jump").as_deref(), Some("K"));
+        assert_eq!(saved2.get_str("controls.bindings", "reload").as_deref(), Some("H"));
+        assert_eq!(saved2.get_str("controls.bindings", "input_veh_accelerate").as_deref(), Some("U"));
+        assert!(saved2.get_str("controls.bindings", "input_unknown_bogus").is_none());
+        assert_eq!(saved2.get_str("controls", "preset").as_deref(), Some("custom"));
     }
 
     #[test]

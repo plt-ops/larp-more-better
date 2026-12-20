@@ -531,9 +531,9 @@ fn ensure_dof_init() {
     }
 }
 
-pub(crate) fn toggle_first_person() {
+pub(crate) fn toggle_first_person_session() {
     if let Some(s) = state().as_mut() {
-        menu::toggle_first_person(s);
+        menu::toggle_first_person_session(s);
     }
 }
 
@@ -605,6 +605,15 @@ fn effective_block_value(
             "settings: tree_tessellation_enabled = on overridden to off (makes foliage and ferns flicker); set LARP_ALLOW_TREE_TESSELLATION=1 to keep it on"
         ));
         return Some(0.0);
+    }
+    if key == "taa" && external_upscaler_active && keep_taa && explicit.is_some_and(|v| v == 0.0) {
+        static OVERRIDE: std::sync::Once = std::sync::Once::new();
+        OVERRIDE.call_once(|| {
+            tracing::warn!(
+                "settings: [graphics.game] taa = \"0\" overridden while an external temporal upscaler                  (DLSS/DLSS-RR/FSR/XeSS) is active to preserve camera jitter; remove taa = \"0\" or set                  LARP_BYPASS_GAME_TAA=1 to force it off"
+            );
+        });
+        return floor(key, title.filter(|&v| v > 0.0).or(Some(2.0)), title);
     }
     if explicit.is_some() {
         return floor(key, explicit, title);
@@ -928,6 +937,47 @@ fn use_saved_output(o: &mut Opt, match_monitor: bool) {
         .iter().any(|var| extra::fixed_by_user(var)) {
         o.env = None;
     }
+}
+
+/// Resolves `resolution = "match_monitor"` against the selected monitor's pixel
+/// size, matching the launcher's `clamp_match_monitor` policy:
+/// - 16:10 displays clamp to the largest inscribed 16:9 standard mode.
+/// - On Series S, ultrawide (`w * 9 > h * 16`) clamps to the largest inscribed
+///   16:9 standard mode at or below `2560x1440`.
+/// - Otherwise, an exact match in `SETTINGS["resolution"].choices` is used.
+/// - Unrecognized sizes fall back to the largest inscribed 16:9 standard mode.
+fn resolve_match_monitor(screen: (u32, u32), series_s: bool) -> Option<f64> {
+    const STANDARD_16_9: [(u32, u32); 5] = [
+        (3840, 2160),
+        (2560, 1440),
+        (1920, 1080),
+        (1664, 936),
+        (1280, 720),
+    ];
+    let (w, h) = screen;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let is_16_10 = u64::from(w) * 10 == u64::from(h) * 16;
+    let is_uw = u64::from(w) * 9 > u64::from(h) * 16;
+    let inscribed_16_9 = |cap_w: u32, cap_h: u32| -> f64 {
+        let (mw, mh) = STANDARD_16_9
+            .iter()
+            .copied()
+            .find(|&(mw, mh)| mw <= cap_w && mh <= cap_h)
+            .unwrap_or((1280, 720));
+        size(mw, mh)
+    };
+    if is_16_10 || (series_s && is_uw) {
+        let cap_w = if series_s && is_uw { w.min(2560) } else { w };
+        let cap_h = if series_s && is_uw { h.min(1440) } else { h };
+        return Some(inscribed_16_9(cap_w, cap_h));
+    }
+    let res = SETTINGS.iter().find(|s| s.key == "resolution")?;
+    if let Some(choice) = res.choices.iter().find(|c| size_of(c.value) == (w, h)) {
+        return Some(choice.value);
+    }
+    Some(inscribed_16_9(w, h))
 }
 
 /// Streamline decides whether to wrap the device and swap chain once. Publish the
@@ -1484,6 +1534,12 @@ pub fn load(path: PathBuf) {
     }
     if let Some(output) = opts.iter_mut().find(|o| o.def.key == "resolution") {
         use_saved_output(output, match_monitor);
+        if match_monitor && output.env.is_none() && output.wanted.is_none() {
+            let series_s = crate::console::current() == crate::console::Console::SeriesS;
+            if let Some(screen) = larp_gpu::selected_monitor_size() {
+                output.launch_value = resolve_match_monitor(screen, series_s);
+            }
+        }
     }
     apply_startup_with(&mut opts, ours);
     if let Some(fps) = opts
@@ -1532,10 +1588,11 @@ pub fn load(path: PathBuf) {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
         }
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, display_path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.launch_value, o.running) {
+            (Some((_, v)), _, _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(v), _) => format!("{} from match_monitor ({})", o.number(v), display_path.display()),
+            (None, None, Some(i)) => format!("{} from {}", o.def.choices[i].text, display_path.display()),
+            (None, None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -2198,6 +2255,43 @@ mod tests {
     }
 
     #[test]
+    fn resolve_match_monitor_handles_ultrawide_1440p_16_10_and_series_s() {
+        let resolve = |screen, series_s| super::resolve_match_monitor(screen, series_s).map(size_of);
+        // Series X: exact supported ultrawide & 16:9 modes pass through natively.
+        assert_eq!(resolve((3440, 1440), false), Some((3440, 1440)));
+        assert_eq!(resolve((2560, 1440), false), Some((2560, 1440)));
+        assert_eq!(resolve((3840, 2160), false), Some((3840, 2160)));
+        assert_eq!(resolve((2560, 1080), false), Some((2560, 1080)));
+        assert_eq!(resolve((5120, 1440), false), Some((5120, 1440)));
+        assert_eq!(resolve((3840, 1600), false), Some((3840, 1600)));
+        assert_eq!(resolve((5120, 2160), false), Some((5120, 2160)));
+        assert_eq!(resolve((1920, 1080), false), Some((1920, 1080)));
+
+        // 16:10 displays clamp to the largest inscribed 16:9 mode on both consoles.
+        assert_eq!(resolve((1920, 1200), false), Some((1920, 1080)));
+        assert_eq!(resolve((1920, 1200), true), Some((1920, 1080)));
+        assert_eq!(resolve((2560, 1600), false), Some((2560, 1440)));
+        assert_eq!(resolve((2880, 1800), false), Some((2560, 1440)));
+        assert_eq!(resolve((3840, 2400), false), Some((3840, 2160)));
+        assert_eq!(resolve((1280, 800), false), Some((1280, 720)));
+
+        // Series S: 16:9 stays native; ultrawide clamps to inscribed 16:9 <= 2560x1440.
+        assert_eq!(resolve((2560, 1440), true), Some((2560, 1440)));
+        assert_eq!(resolve((1920, 1080), true), Some((1920, 1080)));
+        assert_eq!(resolve((3840, 2160), true), Some((3840, 2160)));
+        assert_eq!(resolve((3440, 1440), true), Some((2560, 1440)));
+        assert_eq!(resolve((5120, 1440), true), Some((2560, 1440)));
+        assert_eq!(resolve((5120, 2160), true), Some((2560, 1440)));
+        assert_eq!(resolve((2560, 1080), true), Some((1920, 1080)));
+
+        // Unrecognized non-16:9 or zero sizes.
+        assert_eq!(resolve((3000, 2000), false), Some((2560, 1440)));
+        assert_eq!(resolve((3840, 1080), false), Some((1920, 1080)));
+        assert_eq!(resolve((0, 0), false), None);
+        assert_eq!(resolve((1920, 0), false), None);
+    }
+
+    #[test]
     fn legacy_ui_size_only_uses_active_virtual_hud() {
         assert_eq!(legacy_ui_size(None), (3840, 2160));
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
@@ -2300,6 +2394,23 @@ mod tests {
         assert!(!parse_keep_game_taa(Some("1"), None));
         assert!(!parse_keep_game_taa(None, Some("0")));
         assert!(!parse_keep_game_taa(None, Some("off")));
+    }
+
+    #[test]
+    fn taa_zero_is_overridden_under_external_temporal_upscaler_unless_bypassed() {
+        use super::effective_block_value;
+        // External temporal upscaler + keep_taa=true overrides explicit taa="0" to preserve camera jitter.
+        assert_eq!(effective_block_value("taa", Some(0.0), true, true, Some(2.0), false), Some(2.0));
+        assert_eq!(effective_block_value("taa", Some(0.0), true, true, Some(1.0), false), Some(1.0));
+        assert_eq!(effective_block_value("taa", Some(0.0), true, true, Some(0.0), false), Some(2.0));
+        assert_eq!(effective_block_value("taa", Some(0.0), true, true, None, false), Some(2.0));
+        // Non-zero explicit values stay honored under external upscaler.
+        assert_eq!(effective_block_value("taa", Some(1.0), true, true, Some(2.0), false), Some(1.0));
+        assert_eq!(effective_block_value("taa", Some(2.0), true, true, Some(1.0), false), Some(2.0));
+        // Explicit bypass (LARP_BYPASS_GAME_TAA=1 -> keep_taa=false) honors taa="0".
+        assert_eq!(effective_block_value("taa", Some(0.0), true, false, Some(2.0), false), Some(0.0));
+        // Without an external temporal upscaler, explicit taa="0" is still honored.
+        assert_eq!(effective_block_value("taa", Some(0.0), false, true, Some(2.0), false), Some(0.0));
     }
 
     #[test]
@@ -2562,7 +2673,7 @@ mod tests {
         assert_eq!(row("mixed_input").variable, Some("LARP_MIXED_INPUT"));
         assert_eq!(row("stream_budget").variable, None);
         assert!(["mixed_input", "depth_of_field", "panel_scale", "sensitivity", "display_mode"].iter().all(|k| row(k).live));
-        assert!(["advisor", "fg_backend", "controls", "stream_budget"].iter().all(|k| !row(k).live));
+        assert!(["advisor", "fg_backend", "controls", "stream_budget", "aim_vignette"].iter().all(|k| !row(k).live));
         assert!(!row("panel_shown").kept && !row("graphics_preset").kept && row("panel_scale").kept);
         for r in &rows {
             assert!(r.default.is_none_or(|d| r.values.contains(&d)), "{}", r.key);

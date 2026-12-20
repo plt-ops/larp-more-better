@@ -507,7 +507,7 @@ fn graphics_returns_every_stock_row_to_the_pool_and_shows_only_the_catalog() {
         [Group::Presets, Group::Upscaling, Group::Quality, Group::PostProcessing, Group::Advanced].map(Group::text_key)
     );
     let ours = title.our_rows();
-    assert_eq!(ours.len(), 19);
+    assert_eq!(ours.len(), 20);
     assert!(ours.iter().all(|&(_, index)| ROWS[index].id != NativeRowId::Setting(SettingId::DlssNr)));
     assert_eq!(ours[0].1, catalog::PRESET_INDEX);
     for (row, index) in ours {
@@ -530,7 +530,7 @@ fn graphics_returns_every_stock_row_to_the_pool_and_shows_only_the_catalog() {
             assert_eq!(read::<*mut c_void>(row, DATA), catalog::cell_address(index));
         }
     }
-    assert_eq!(log(|log| log.totals.clone()), [(published_total(5 * 2 + 19), 19)]);
+    assert_eq!(log(|log| log.totals.clone()), [(published_total(5 * 2 + 20), 20)]);
     drop(title);
     log(|log| assert_eq!(log.built, log.freed, "no row leaks back out of the pool"));
 }
@@ -991,7 +991,7 @@ fn live_preview_rows_share_the_session_and_bypass_the_persistent_apply_path() {
     let first_freed = log(|log| log.freed);
     run_build_with_preview(&mut title, GRAPHICS_TAB, &backend, 77, Some(&preview));
     let graphics = title.our_rows();
-    assert_eq!(graphics.len(), 20);
+    assert_eq!(graphics.len(), 21);
     assert_eq!(graphics[0].1, index);
     assert_eq!(graphics[1].1, catalog::PRESET_INDEX);
     assert_eq!(unsafe { read::<u32>(graphics[1].0, ORDER) }, 1);
@@ -999,7 +999,7 @@ fn live_preview_rows_share_the_session_and_bypass_the_persistent_apply_path() {
     assert_eq!(unsafe { read::<u8>(graphics[0].0, FIELDS) }, 1);
     // Donor cached during Display tab skips the throwaway 77-row stock Graphics build.
     assert_eq!(log(|log| log.freed) - first_freed, 17);
-    assert_eq!(log(|log| log.totals.last().copied()), Some((29, 20)));
+    assert_eq!(log(|log| log.totals.last().copied()), Some((30, 21)));
 
     // Steady-state after_update frames do not spam visibility setters (transitions only).
     unsafe { preview.after_update(p as usize, true) };

@@ -183,6 +183,7 @@ fn report_test(root: &Path) -> Result<()> {
         version: "",
         root,
         canaries: &["PRIVACY_CANARY"],
+        hardware: None,
     })?;
     let url = report::issue_url("v0.7.0", 0x887a0006)?;
     ensure!(url.len() <= 1800);
@@ -234,11 +235,13 @@ fn run() -> Result<()> {
         CliAction::ReportTest(dir) => report_test(&std::path::absolute(dir)?),
         CliAction::Report => {
             let runtime = report::runtime_canaries(root, &discover::steam_roots());
+            let hw = discover::hardware();
             let p = report::build(report::ReportPlan {
                 include_save: false,
                 version: "",
                 root,
                 canaries: &runtime.iter().map(String::as_str).collect::<Vec<_>>(),
+                hardware: Some(&hw),
             })?;
             println!("{}", p.display());
             Ok(())

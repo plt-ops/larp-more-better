@@ -85,7 +85,7 @@ $runtimeOn = @('LARP_RT_OWN_COMPACTION', 'LARP_TABLE_MEMO', 'LARP_BUDGET_ZERO_AT
     'LARP_TEXEVENTS_OURS_ASYNC', 'LARP_MIPS_FAST_EMPTY_DRAIN',
     'LARP_DSTORAGE_FAST_EMPTY_PROBE', 'LARP_DSTORAGE_SKIP_EMPTY_WAKE',
     'LARP_DRAW_BORROW_FED',
-    'LARP_DSTORAGE_LOW_IO_PRIO', 'LARP_LIGHTING_SPLIT_4WAY', 'LARP_PSO_IDLE_HYDRATE',
+    'LARP_DSTORAGE_LOW_IO_PRIO', 'LARP_PSO_IDLE_HYDRATE',
     'LARP_HOST_BOUNDED_REAP', 'LARP_REGIONS_SEQLOCK', 'LARP_WCDEMAND_FAST',
     'LARP_PACKFILE_CACHE', 'LARP_DEFERRED_DRAIN', 'LARP_XMEM_LAZY_COMMIT')
 $runtimeOff = @('LARP_DEEP_BARRIERS', 'LARP_CARD_CLOCK', 'LARP_COPY_MEMO', 'LARP_SENDPREP',
@@ -99,6 +99,7 @@ $runtimeNull = [ordered]@{
     LARP_SUBRENDER_WORKERS = '5'
     LARP_RECORDER_WORKERS = '6'
     LARP_SUBRENDER_CAP = '4'
+    LARP_LIGHTING_SPLIT_4WAY = '1'
 }
 $runtimeKeys = $runtimeOn + $runtimeOff + @($runtimeNull.Keys) + @('LARP_DISCARD_ZERO', 'LARP_PREWARM_TIER', 'LARP_SHADER_TUNE_JSON', 'LARP_SMT_POLICY',
     'LARP_GUEST_LARGE_PAGES', 'LARP_INFLATE_CACHE_MB', 'LARP_ASYNC_RESIDENT', 'LARP_RAM_TRIM', 'LARP_STACKS_AT_KILL', 'LARP_TITLE_WATCHDOG',
@@ -116,7 +117,7 @@ $envNames = @(
     'LARP_DISPLAY_MODE', 'LARP_RESOLUTION',
     'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE', 'LARP_UPSCALER', 'LARP_DLSS_RR_SCALE', 'LARP_AUDIO_DEVICE_MS',
     'LARP_AUDIO_PRIORITY', 'LARP_SKIP_PIPELINES',
-    'LARP_VIGNETTE', 'LARP_HDR_VIGNETTE',
+    'LARP_VIGNETTE', 'LARP_HDR_VIGNETTE', 'LARP_AIM_VIGNETTE',
     'LARP_CONTROLS', 'LARP_VSYNC', 'LARP_NO_TEARING', 'LARP_UNFOCUSED_FPS', 'LARP_OWNED',
     'LARP_FRAME_PACING', 'LARP_FRAME_PACING_FPS', 'LARP_FRAME_CAP', 'LARP_CORES', 'LARP_MIXED_INPUT', 'LARP_DOF',
     'LARP_RECOMP', 'LARP_TTAS_SPINFIX', 'LARP_TTAS_SPIN_CAP', 'LARP_TEXTURE_BIAS', 'LARP_HDR_SHOTS', 'LARP_FRAME_GENERATOR', 'LARP_XESS_FG', 'LARP_MFG_UNLOCKER_DLL',
@@ -698,14 +699,16 @@ try {
         $effects = $text.IndexOf("Add-Heading 'Effects'", $reset)
         $rt = $text.IndexOf("Add-Heading 'Ray tracing'", $game)
         Assert-Equal $true ($effects -gt $reset -and $effects -lt $rt)
-        $hidden = @('lumasharpen','vibrance','aim_vignette','lens_flare','letterbox','dark_edges','screen_overlay')
-        foreach ($key in $hidden + @('depth_of_field', 'vignette')) {
+        $hidden = @('lumasharpen','vibrance','lens_flare','letterbox','dark_edges','screen_overlay')
+        foreach ($key in $hidden + @('depth_of_field', 'vignette', 'aim_vignette')) {
             $choice = "Add-Choice '$key'"
             $at = $text.IndexOf($choice)
             Assert-Equal $at $text.LastIndexOf($choice)
-            if ($key -in 'depth_of_field', 'vignette') {
+            if ($key -in 'depth_of_field', 'vignette', 'aim_vignette') {
                 Assert-Equal $true ($at -gt $effects -and $at -lt $rt)
-                if ($key -eq 'vignette') {
+                if ($key -eq 'aim_vignette') {
+                    Assert-Equal $true ($at -gt $text.IndexOf("Add-Choice 'vignette'"))
+                } elseif ($key -eq 'vignette') {
                     Assert-Equal $true ($at -gt $text.IndexOf("Add-Choice 'depth_of_field'"))
                 } else {
                     Assert-Equal $true ($text.Substring($at, $rt - $at).Contains("'on' 'Off disables depth of field"))
@@ -1531,13 +1534,14 @@ try {
         Assert-Equal '1' $env:LARP_READONLY_EXTENT_CACHE
     }
 
-    Test-Case 'four-way lighting split defaults on and accepts inherited or env.ini opt-outs' {
+    Test-Case 'lighting split defers to the engine default-off and accepts inherited or env.ini opt-ins' {
         $defaults = Read-TestRuntime 65536
-        Assert-Equal '1' $defaults.LARP_LIGHTING_SPLIT_4WAY
+        Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT_4WAY
         Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT
         Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT_3WAY
-        $shell = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT_4WAY = '0' }
-        Assert-Equal '0' $shell.LARP_LIGHTING_SPLIT_4WAY
+        $shell = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT = '1'; LARP_LIGHTING_SPLIT_4WAY = '1' }
+        Assert-Equal '1' $shell.LARP_LIGHTING_SPLIT
+        Assert-Equal '1' $shell.LARP_LIGHTING_SPLIT_4WAY
         $ini = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT_4WAY = '1' } -EnvLines 'LARP_LIGHTING_SPLIT_4WAY = 0'
         Assert-Equal '0' $ini.LARP_LIGHTING_SPLIT_4WAY
     }

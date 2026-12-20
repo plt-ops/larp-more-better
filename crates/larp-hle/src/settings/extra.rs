@@ -158,6 +158,12 @@ pub(super) const STARTS: &[Start] = &[
         first: None,
     },
     Start {
+        key: "aim_vignette",
+        store: Store::Menu,
+        values: &[("on", "menu.choice.on"), ("off", "menu.choice.off")],
+        first: Some("LARP_AIM_VIGNETTE"),
+    },
+    Start {
         key: "graphics_preset",
         store: Store::Menu,
         values: &[

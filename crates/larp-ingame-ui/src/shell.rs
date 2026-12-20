@@ -883,11 +883,12 @@ impl OverlayShell {
     fn sync_hud(&mut self, t: f64) {
         let mode = self.hud_mode();
         let visible = self.hud_vis.value(t) > 0.0 || self.hud_vis.target() > 0.0;
+        let instant = self.reduce_motion();
         self.hud_vis
-            .set(if mode == HudMode::Off { 0.0 } else { 1.0 }, t, false);
+            .set(if mode == HudMode::Off { 0.0 } else { 1.0 }, t, instant);
         if mode != HudMode::Off {
             let morph = if mode == HudMode::Expanded { 1.0 } else { 0.0 };
-            self.hud_morph.set(morph, t, !visible);
+            self.hud_morph.set(morph, t, instant || !visible);
         }
     }
 
@@ -2218,6 +2219,26 @@ mod tests {
             .map(|w| w.1)
             .collect();
         assert_eq!(writes, [1, 2, 0]);
+    }
+
+    #[test]
+    fn reduce_motion_snaps_hud_visibility_and_morph_without_animating() {
+        let boot = Rig::quiet_boot()
+            .with(SettingId::ReduceMotion, value::ON)
+            .with(SettingId::PerfHud, value::HUD_OFF);
+        let mut r = Rig::new(boot);
+        r.shell.set_hud_mode(value::HUD_COMPACT, 1.0);
+        let v = r.shell.view();
+        assert_eq!(v.hud_vis, 1.0);
+        assert_eq!(v.hud_morph, 0.0);
+
+        r.shell.set_hud_mode(value::HUD_EXPANDED, 1.0);
+        let v = r.shell.view();
+        assert_eq!(v.hud_vis, 1.0);
+        assert_eq!(v.hud_morph, 1.0);
+
+        r.shell.set_hud_mode(value::HUD_OFF, 1.0);
+        assert_eq!(r.shell.view().hud_vis, 0.0);
     }
 
     #[test]

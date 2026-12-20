@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use crate::object::This;
 
 // DXGI formats of the title's deferred pass.
+const RGBA8_TYPELESS: u32 = 27;
 const RGBA8_UNORM: u32 = 28;
 const RGBA8_UNORM_SRGB: u32 = 29;
 const RG16_FLOAT: u32 = 34;
@@ -158,6 +159,13 @@ pub(crate) fn clear() {
 
 static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
+#[cfg(test)]
+pub(crate) fn set_guide_targets_for_test(slots: [usize; 3]) {
+    for (target, resource) in GUIDE_TARGETS.iter().zip(slots) {
+        target.store(resource, Relaxed);
+    }
+}
+
 /// The guide slot title resource `resource` is bound to in the G-buffer kept, while binds are watched.
 pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
     if resource == 0 || !watching() {
@@ -168,6 +176,39 @@ pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
 
 /// Whether a title entry taking a guide target to the undefined layout keeps the host layout: no discard flag
 /// and host memory of its own, so ray reconstruction still samples the guide written this frame.
+/// Minimum render dimensions for G-buffer guide targets (covers 720p Ultra
+/// Performance 426x240 while skipping tiny LUTs/icons and synthetic tests).
+const MIN_GUIDE_WIDTH: u64 = 320;
+const MIN_GUIDE_HEIGHT: u32 = 180;
+
+/// Whether a D3D12 resource description matches one of the title's G-buffer
+/// guide render targets (slots 0..=2: diffuse albedo, normal+roughness,
+/// specular albedo -- single-mip, single-sample 2D RGBA8 render targets).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_guide_target_desc(
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    sample_count: u32,
+    format: u32,
+    flags: u32,
+) -> bool {
+    const TEXTURE2D: u32 = 3;
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    const ALLOW_DEPTH_STENCIL: u32 = 2;
+    dimension == TEXTURE2D
+        && width >= MIN_GUIDE_WIDTH
+        && height >= MIN_GUIDE_HEIGHT
+        && depth_or_array == 1
+        && mip_levels == 1
+        && sample_count <= 1
+        && (flags & ALLOW_RENDER_TARGET) != 0
+        && (flags & ALLOW_DEPTH_STENCIL) == 0
+        && matches!(format, RGBA8_TYPELESS | RGBA8_UNORM | RGBA8_UNORM_SRGB)
+}
+
 pub(crate) fn keeps_guide_layout(layout: [u32; 2], flags: u32, guide: bool, pooled: bool, aliased: bool) -> bool {
     const UNDEFINED: u32 = u32::MAX;
     const DISCARD: u32 = 1;
@@ -280,5 +321,30 @@ mod tests {
         assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
         assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
         assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
+    }
+
+    #[test]
+    fn guide_target_desc_matches_only_gbuffer_rgba8_render_targets() {
+        const TEX2D: u32 = 3;
+        const RTV: u32 = 1;
+        const DSV: u32 = 2;
+        const UAV: u32 = 4;
+        for fmt in [RGBA8_TYPELESS, RGBA8_UNORM, RGBA8_UNORM_SRGB] {
+            assert!(is_guide_target_desc(TEX2D, 2224, 1248, 1, 1, 1, fmt, RTV));
+            assert!(is_guide_target_desc(TEX2D, 1712, 960, 1, 1, 1, fmt, RTV | UAV));
+            assert!(is_guide_target_desc(TEX2D, 320, 180, 1, 1, 1, fmt, RTV));
+        }
+        // Reject non-RGBA8 (RG16F motion vectors, RGBA16F HDR, BGRA8), depth, non-RT, mips, arrays, MSAA, tiny LUTs.
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 1, 1, RG16_FLOAT, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 1, 1, 10, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 1, 1, 87, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 1, 1, RGBA8_UNORM, UAV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 1, 1, RGBA8_UNORM, RTV | DSV));
+        assert!(!is_guide_target_desc(1, 2224, 1248, 1, 1, 1, RGBA8_UNORM, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 2, 1, 1, RGBA8_UNORM, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 2, 1, RGBA8_UNORM, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 0, 1, RGBA8_UNORM, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 2224, 1248, 1, 1, 4, RGBA8_UNORM, RTV));
+        assert!(!is_guide_target_desc(TEX2D, 64, 64, 1, 1, 1, RGBA8_UNORM, RTV));
     }
 }

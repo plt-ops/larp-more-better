@@ -123,7 +123,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale", "+depth_of_field"]),
+            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale", "+depth_of_field", "+aim_vignette"]),
         ],
     ),
 ];
@@ -665,6 +665,7 @@ fn view(s: &State) -> View {
                     let label = larp_core::i18n::lookup(&label_key)
                         .unwrap_or_else(|| match o.key {
                             "depth_of_field" => "Depth of field",
+                    "aim_vignette" => "Aim & speed vignette",
                             "mixed_input" => "Mixed input",
                             _ => t(&label_key),
                         })
@@ -822,6 +823,7 @@ fn view(s: &State) -> View {
             let label = larp_core::i18n::lookup(&label_key)
                 .unwrap_or_else(|| match o.key {
                     "depth_of_field" => "Depth of field",
+                    "aim_vignette" => "Aim & speed vignette",
                     "mixed_input" => "Mixed input",
                     _ => t(&label_key),
                 })
@@ -829,6 +831,7 @@ fn view(s: &State) -> View {
             let about = larp_core::i18n::lookup(&about_key)
                 .unwrap_or_else(|| match o.key {
                     "depth_of_field" => "Toggles depth of field blur passes live (LARP_DOF).",
+                    "aim_vignette" => "Darkens screen edges while aiming or moving fast; off skips both spotmeter blocks on next start (LARP_AIM_VIGNETTE=0).",
                     "mixed_input" => "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT).",
                     _ => t(&about_key),
                 })

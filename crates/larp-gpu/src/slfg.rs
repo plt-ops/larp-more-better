@@ -1320,7 +1320,7 @@ pub fn set_menu_fg_pause_enabled_override(enabled: Option<bool>) {
 }
 
 #[inline]
-pub(crate) fn menu_fg_pause_active() -> bool {
+pub fn menu_fg_pause_active() -> bool {
     MENU_FG_PAUSE.load(Acquire) && menu_fg_pause_enabled()
 }
 

@@ -29,7 +29,8 @@ impl Size {
     pub fn from_setting(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" => Self::Off,
-            "mini" | "small" => Self::Small,
+            "mini" | "small" | "compact" => Self::Small,
+            "medium" | "expanded" | "detail" | "detailed" | "full" | "1" => Self::Medium,
             _ => Self::Medium,
         }
     }

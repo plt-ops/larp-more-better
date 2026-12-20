@@ -111,9 +111,10 @@ pub enum SettingId {
     SharpenMode,
     DsTriggers,
     DsHaptics,
+    AimVignette,
 }
 
-pub const SETTING_COUNT: usize = 41;
+pub const SETTING_COUNT: usize = 42;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -158,6 +159,7 @@ impl SettingId {
         SettingId::SharpenMode,
         SettingId::DsTriggers,
         SettingId::DsHaptics,
+        SettingId::AimVignette,
     ];
 
     pub const fn index(self) -> usize {
@@ -674,15 +676,15 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     },
     SettingSpec {
         id: SettingId::Vignette,
-        label: "Vignette",
+        label: "Vignette (Dark Edges)",
         home: Tab::Visuals,
         quick: false,
         advanced: false,
-        when: When::Start,
+        when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
         default: 1,
-        blurb: ["Enables screen-edge darkening.", "Turn it off to brighten the corners."],
+        blurb: ["Enables screen-edge darkening.", "Turn it off to remove dark edges live."],
     },
     SettingSpec {
         id: SettingId::Resolution,
@@ -765,7 +767,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         when: When::Now,
         control: Control::Choice,
         options: &["Off", "L3 + R3", "Steam Right Grip"],
-        default: value::PAD_FIRST_PERSON_STICKS,
+        default: value::PAD_FIRST_PERSON_OFF,
         blurb: ["Switches between first and third person on a controller.", "Changes apply straight away."],
     },
     SettingSpec {
@@ -834,6 +836,21 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: ["Plays game audio through the DualSense haptic motors.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::AimVignette,
+        label: "Aim & speed vignette",
+        home: Tab::Visuals,
+        quick: false,
+        advanced: false,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: [
+            "Darkens edges when aiming or moving fast.",
+            "Also off when Vignette is off. Next start.",
+        ],
     },
 ];
 
@@ -1108,11 +1125,11 @@ mod tests {
         assert_eq!(s.label(SettingId::MenuStyle), "Quick Panel");
         assert_eq!(SettingId::Upscaler.spec().options[3], "Off");
         assert_eq!(s.get(SettingId::PadChord), value::ON, "Start and Select open the quick panel");
-        assert_eq!(s.label(SettingId::PadFirstPerson), "L3 + R3");
+        assert_eq!(s.label(SettingId::PadFirstPerson), "Off");
         assert_eq!(s.label(SettingId::WindowMode), "Borderless");
         assert_eq!(s.label(SettingId::HdrBrightness), "1.00");
         assert_eq!(s.label(SettingId::SharpenMode), "NVIDIA NIS");
-        assert_eq!((s.get(SettingId::DsTriggers), s.get(SettingId::DsHaptics)), (value::ON, value::ON));
+        assert_eq!((s.get(SettingId::DsTriggers), s.get(SettingId::DsHaptics), s.get(SettingId::AimVignette)), (value::ON, value::ON, value::ON));
     }
 
     #[test]
@@ -1124,6 +1141,8 @@ mod tests {
             (SettingId::PadFirstPerson, When::Now),
             (SettingId::DsTriggers, When::Now),
             (SettingId::DsHaptics, When::Now),
+            (SettingId::Vignette, When::Now),
+            (SettingId::AimVignette, When::Start),
         ] {
             assert_eq!(id.spec().when, when, "{id:?}");
         }

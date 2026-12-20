@@ -284,6 +284,19 @@ pub fn rr_active() -> bool {
     crate::gbuffer::watching() && !RR_BROKEN.load(Relaxed)
 }
 
+/// Whether DLSS Ray Reconstruction needs non-pooled G-buffer guide targets
+/// (active watch, taken `DLSS_RR`, or configured `DLSS_RR` before the first
+/// frame reset / NGX context creation when `poolheap::lay_out` runs).
+pub(crate) fn rr_guides_needed() -> bool {
+    if RR_BROKEN.load(Relaxed) {
+        return false;
+    }
+    if crate::gbuffer::watching() || upscaler() == DLSS_RR {
+        return true;
+    }
+    ASKED_UPSCALER.load(Relaxed) == DLSS_RR && NGX.get().is_none_or(|n| n.rr)
+}
+
 /// Whether Ray Reconstruction is denoising the frames right now: [`rr_active`], and not held in a
 /// sustained Super Resolution fallback, so the title's own reflection denoisers can stand in.
 pub fn rr_denoising() -> bool {

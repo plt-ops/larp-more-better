@@ -1,10 +1,10 @@
 //! Sub-allocator for small CPU-visible VRAM (`GPU_UPLOAD` or verified NVAPI CVV) buffers.
 //!
-//! `LARP_FED_DIRECT=under16g` (and `auto`, the default) enables packing on
-//! adapters with less than 16 GiB of dedicated memory that advertise D3D12
-//! `GPU_UPLOAD` or have verified local-VRAM NVAPI CVV (`nvapi_cvv = on` /
-//! `LARP_CVV=1` on Win10 / pre-24H2 Win11 ReBAR RTX 30/40/50). Use `1` or `all`
-//! to enable it on every eligible adapter, or `0` to disable packing.
+//! `LARP_FED_DIRECT` defaults to `off` (including `auto`/unset). Use `under16g`
+//! to opt in on adapters with less than 16 GiB of dedicated memory that advertise
+//! D3D12 `GPU_UPLOAD` or have verified local-VRAM NVAPI CVV (`nvapi_cvv = on` /
+//! `LARP_CVV=1` on Win10 / pre-24H2 Win11 ReBAR RTX 30/40/50), or `1`/`all` to
+//! enable packing on every eligible adapter.
 //!
 //! D3D12 committed buffers are rounded up to 64 KiB by the runtime. In dense
 //! scenes, the title holds 6,000+ small buffer objects (`Shadow::uploaded_copy`)
@@ -366,9 +366,9 @@ impl Policy {
             value,
             &["0", "off", "false", "no", "under16g", "auto", "1", "on", "true", "yes", "all"],
         ) {
-            Some("0" | "off" | "false" | "no") => Self::Off,
+            Some("under16g") => Self::Under16Gib,
             Some("1" | "on" | "true" | "yes" | "all") => Self::All,
-            _ => Self::Under16Gib,
+            _ => Self::Off,
         }
     }
 
@@ -713,8 +713,8 @@ mod tests {
                         (Some("on"), [true; 6]),
                         (Some("all"), [true; 6]),
                         (Some(" UnDeR16G "), [true, true, true, false, false, false]),
-                        (Some("auto"), [true, true, true, false, false, false]),
-                        (None, [true, true, true, false, false, false]),
+                        (Some("auto"), [false; 6]),
+                        (None, [false; 6]),
                     ];
                     for (mode, enabled) in modes {
                         let policy = Policy::parse(mode.map(OsStr::new));
@@ -741,15 +741,13 @@ mod tests {
         for word in [" 1 ", " ON ", " TrUe ", " YeS ", " ALL "] {
             assert_eq!(Policy::parse(Some(OsStr::new(word))), Policy::All);
         }
-        assert_eq!(Policy::parse(None), Policy::Under16Gib);
-        for word in [" UnDeR16G ", " AuTo ", " "] {
-            assert_eq!(Policy::parse(Some(OsStr::new(word))), Policy::Under16Gib);
+        assert_eq!(Policy::parse(None), Policy::Off);
+        for word in [" AuTo ", " "] {
+            assert_eq!(Policy::parse(Some(OsStr::new(word))), Policy::Off);
         }
+        assert_eq!(Policy::parse(Some(OsStr::new(" UnDeR16G "))), Policy::Under16Gib);
         let default_policy = Policy::parse(None);
-        for gib in [8u64, 12] {
-            assert!(default_policy.enabled_for(Some(gib << 30), || true), "{gib} GiB should default on");
-        }
-        for gib in [16u64, 24, 32] {
+        for gib in [8u64, 12, 16, 24, 32] {
             assert!(!default_policy.enabled_for(Some(gib << 30), || true), "{gib} GiB should default off");
         }
         let capped = Policy::Under16Gib;

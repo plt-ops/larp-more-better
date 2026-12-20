@@ -16,7 +16,7 @@ use crate::prewarm::{self, PrewarmLook, PrewarmView};
 use crate::restart::PendingSet;
 use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason};
 use crate::shell::{UndoRecord, ViewMode, node};
-use crate::telemetry::{FgHealth, PerfStats, PerfStatus, base_and_output_fps};
+use crate::telemetry::{FgHealth, PerfStats, PerfStatus, base_and_output_fps, base_and_output_low1_fps};
 
 pub const ROW_H: f32 = 64.0;
 pub const ACH_ROW_H: f32 = 64.0;
@@ -1101,39 +1101,75 @@ fn rate_line(stats: &PerfStats) -> Line<40> {
     }
 }
 
-fn hud_layout(p: &mut Painter, v: &View, rate: &str, details: &[Line<128>]) -> Rect {
-    let base = p.measure(rate, ty::CAPTION, true);
+fn hud_specs_line(status: &PerfStatus) -> Option<&str> {
+    let specs = status.specs.as_str();
+    (!specs.is_empty()).then_some(specs)
+}
+
+fn hud_layout(
+    p: &mut Painter,
+    v: &View,
+    rate: &str,
+    specs: Option<&str>,
+    details: &[Line<128>],
+) -> Rect {
+    let mut base = p.measure(rate, ty::CAPTION, true);
+    if let Some(specs) = specs {
+        base = base.max(p.measure(specs, ty::CAPTION, true));
+    }
     let detail = details.iter().fold(base, |width, line| {
         width.max(p.measure(line.as_str(), ty::CAPTION, true))
     });
     let morph = v.hud_morph.clamp(0.0, 1.0);
-    Rect::new(
-        HUD_MARGIN,
-        HUD_MARGIN,
-        (lerp(base, detail, morph) + 20.0).min(p.full_w() - 2.0 * HUD_MARGIN),
-        HUD_COMPACT_H + details.len() as f32 * HUD_DETAIL_ROW_H * morph,
-    )
+    let w = (lerp(base, detail, morph) + 20.0).min(p.full_w() - 2.0 * HUD_MARGIN);
+    let compact_h = HUD_COMPACT_H + if specs.is_some() { HUD_DETAIL_ROW_H } else { 0.0 };
+    let h = compact_h + details.len() as f32 * HUD_DETAIL_ROW_H * morph;
+    let x = if v.status.hud_corner.is_right() {
+        (p.full_w() - HUD_MARGIN - w).max(HUD_MARGIN)
+    } else {
+        HUD_MARGIN
+    };
+    let y = if v.status.hud_corner.is_bottom() {
+        (p.full_h() - HUD_MARGIN - h).max(HUD_MARGIN)
+    } else {
+        HUD_MARGIN
+    };
+    Rect::new(x, y, w, h)
 }
 
-fn hud_details(v: &View) -> ([Line<128>; 5], usize) {
+fn timing_line(gpu_ms: Option<f32>, cpu_ms: f32) -> Option<Line<128>> {
+    let gpu = gpu_ms.filter(|ms| ms.is_finite() && *ms >= 0.0);
+    let cpu = (cpu_ms.is_finite() && cpu_ms > 0.0).then_some(cpu_ms);
+    match (gpu, cpu) {
+        (Some(g), Some(c)) => Some(Line::format(format_args!("GPU  {g:.1} ms  |  CPU  {c:.1} ms"))),
+        (Some(g), None) => Some(Line::format(format_args!("GPU  {g:.1} ms"))),
+        (None, Some(c)) => Some(Line::format(format_args!("CPU  {c:.1} ms"))),
+        (None, None) => None,
+    }
+}
+
+fn hud_details(v: &View) -> ([Line<128>; 3], usize) {
     let status = &v.status;
-    let low: Line<16> = if v.stats.low1_fps > 0.0 {
-        Line::format(format_args!("{:.0} FPS", v.stats.low1_fps))
+    let low_line = if let Some((base, out)) = base_and_output_low1_fps(&v.stats, status) {
+        Line::format(format_args!("1% low  {base:.0}->{out:.0} FPS"))
+    } else if v.stats.low1_fps.is_finite() && v.stats.low1_fps > 0.0 {
+        Line::format(format_args!("1% low  {:.0} FPS", v.stats.low1_fps))
     } else {
-        Line::format(format_args!("--"))
+        Line::format(format_args!("1% low  --"))
     };
-    let gpu = frame_time(v.stats.gpu_ms);
-    let cpu = frame_time((v.stats.cpu_ms > 0.0).then_some(v.stats.cpu_ms));
     let (fg, _) = fg_line(status);
     let upscaler = if status.upscaler.is_empty() { "Native" } else { status.upscaler };
-    let specs = status.specs.as_str();
-    ([
-        Line::format(format_args!("1% low  {}", low.as_str())),
-        Line::format(format_args!("VRAM  {:.1} / {:.1} GB", status.vram_used_gb, status.vram_total_gb)),
-        Line::format(format_args!("GPU  {}  |  CPU  {}", gpu.as_str(), cpu.as_str())),
-        Line::format(format_args!("{upscaler}  |  {}", fg.as_str())),
-        Line::format(format_args!("{specs}")),
-    ], if specs.is_empty() { 4 } else { 5 })
+    let mut rows = [Line::new(), Line::new(), Line::new()];
+    let mut len = 0;
+    rows[len] = low_line;
+    len += 1;
+    if let Some(timing) = timing_line(v.stats.gpu_ms, v.stats.cpu_ms) {
+        rows[len] = timing;
+        len += 1;
+    }
+    rows[len] = Line::format(format_args!("{upscaler}  |  {}", fg.as_str()));
+    len += 1;
+    (rows, len)
 }
 
 fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
@@ -1141,37 +1177,41 @@ fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
         return None;
     }
     let rate = rate_line_with_status(&v.stats, &v.status);
+    let specs = hud_specs_line(&v.status);
     let (details, len) = hud_details(v);
-    Some(hud_layout(p, v, rate.as_str(), &details[..len]))
+    Some(hud_layout(p, v, rate.as_str(), specs, &details[..len]))
 }
 
 fn hud(p: &mut Painter, v: &View) {
     let rate = rate_line_with_status(&v.stats, &v.status);
+    let specs = hud_specs_line(&v.status);
     let (details, len) = hud_details(v);
     let details = &details[..len];
-    let r = hud_layout(p, v, rate.as_str(), details);
+    let r = hud_layout(p, v, rate.as_str(), specs, details);
     p.set_opacity(v.hud_vis);
     p.glass(r, HUD_PLATE, [HUD_RADIUS; 4], 0.0);
     p.border(r, vd::BORDER_CONTROL, 1.0, HUD_RADIUS, None);
     p.push_clip(r);
     let baseline = r.y + 17.0;
     p.text(rate.as_str(), r.x + 10.0, baseline, ty::CAPTION, WHITE, true);
-    for (index, line) in details.iter().enumerate() {
-        let y = baseline + HUD_DETAIL_ROW_H * (index + 1) as f32;
+    let mut row = 1usize;
+    if let Some(specs) = specs {
+        let y = baseline + HUD_DETAIL_ROW_H * row as f32;
+        if y <= r.bottom() - 3.0 {
+            p.text(specs, r.x + 10.0, y, ty::CAPTION, vd::TEXT_PRIMARY, true);
+        }
+        row += 1;
+    }
+    for line in details {
+        let y = baseline + HUD_DETAIL_ROW_H * row as f32;
         if y > r.bottom() - 3.0 {
             break;
         }
-        p.text(line.as_str(), r.x + 10.0, y, ty::CAPTION, vd::TEXT_SECONDARY, true);
+        p.text(line.as_str(), r.x + 10.0, y, ty::CAPTION, vd::TEXT_PRIMARY, true);
+        row += 1;
     }
     p.pop_clip();
     p.set_opacity(1.0);
-}
-
-fn frame_time(ms: Option<f32>) -> Line<16> {
-    match ms {
-        Some(ms) => Line::format(format_args!("{ms:.1} ms")),
-        None => Line::format(format_args!("-")),
-    }
 }
 
 pub fn fg_line(st: &PerfStatus) -> (Line<96>, bool) {
@@ -1219,7 +1259,7 @@ fn toast_rect(lane: ToastLane, w: f32, level: f32, motion: f32) -> Rect {
     let x = lane.center - w * 0.5;
     let hidden = 1.0 - level.clamp(0.0, 1.0);
     let y = match lane.avoid {
-        Some(h) if x < h.right() && x + w > h.x => {
+        Some(h) if x < h.right() && x + w > h.x && h.y < TOAST_TOP + TOAST_H + TOAST_GAP => {
             TOAST_TOP.max(h.bottom() + TOAST_GAP) + hidden * TOAST_RISE * motion
         }
         _ => TOAST_TOP - hidden * (TOAST_TOP + 60.0) * motion,
@@ -1482,7 +1522,7 @@ fn achievement_toast_rect(
         AchievementToastPosition::TopCenter => {
             let x = (lane.center - w * 0.5).clamp(margin, (fw - w - margin).max(margin));
             let base_y = match lane.avoid {
-                Some(hud) if x < hud.right() && x + w > hud.x => {
+                Some(hud) if x < hud.right() && x + w > hud.x && hud.y < TOAST_TOP + h + TOAST_GAP => {
                     TOAST_TOP.max(hud.bottom() + TOAST_GAP)
                 }
                 _ => TOAST_TOP,
@@ -1492,14 +1532,22 @@ fn achievement_toast_rect(
         }
         AchievementToastPosition::BottomCenter => {
             let x = (lane.center - w * 0.5).clamp(margin, (fw - w - margin).max(margin));
-            let base_y = (fh - 36.0 - h).max(margin);
+            let mut base_y = (fh - 36.0 - h).max(margin);
+            if let Some(hud) = lane.avoid
+                && x < hud.right()
+                && x + w > hud.x
+                && base_y < hud.bottom()
+                && base_y + h > hud.y
+            {
+                base_y = (hud.y - TOAST_GAP - h).max(margin);
+            }
             let y = base_y + hidden * (h + 48.0) * motion;
             Rect::new(x, y, w, h)
         }
         AchievementToastPosition::TopRight => {
             let x = (fw - sheet_w - margin - w).max(margin);
             let base_y = match lane.avoid {
-                Some(hud) if x < hud.right() && x + w > hud.x => {
+                Some(hud) if x < hud.right() && x + w > hud.x && hud.y < TOAST_TOP + h + TOAST_GAP => {
                     TOAST_TOP.max(hud.bottom() + TOAST_GAP)
                 }
                 _ => TOAST_TOP,
@@ -1509,7 +1557,15 @@ fn achievement_toast_rect(
         }
         AchievementToastPosition::BottomRight => {
             let x = (fw - sheet_w - margin - w).max(margin);
-            let base_y = (fh - 36.0 - h).max(margin);
+            let mut base_y = (fh - 36.0 - h).max(margin);
+            if let Some(hud) = lane.avoid
+                && x < hud.right()
+                && x + w > hud.x
+                && base_y < hud.bottom()
+                && base_y + h > hud.y
+            {
+                base_y = (hud.y - TOAST_GAP - h).max(margin);
+            }
             let y = base_y + hidden * (h + 48.0) * motion;
             Rect::new(x, y, w, h)
         }
@@ -2080,9 +2136,11 @@ mod tests {
     use crate::telemetry::FgHealth;
 
     #[test]
-    fn expanded_hud_displays_unknown_and_measured_gpu_times() {
-        assert_eq!(frame_time(None).as_str(), "-");
-        assert_eq!(frame_time(Some(7.5)).as_str(), "7.5 ms");
+    fn expanded_hud_omits_unknown_gpu_and_formats_known_timings() {
+        assert_eq!(timing_line(Some(7.5), 3.2).as_ref().map(Line::as_str), Some("GPU  7.5 ms  |  CPU  3.2 ms"));
+        assert_eq!(timing_line(None, 3.2).as_ref().map(Line::as_str), Some("CPU  3.2 ms"));
+        assert_eq!(timing_line(Some(7.5), 0.0).as_ref().map(Line::as_str), Some("GPU  7.5 ms"));
+        assert!(timing_line(None, 0.0).is_none());
     }
 
     #[test]
@@ -2233,7 +2291,100 @@ mod tests {
     fn hud_paper_white_reads_over_a_thousand_nit_sky() {
         for paper in [80.0, 150.0, 203.0, 300.0] {
             let sky = [1000.0 / paper; 3];
-            assert!(contrast(to_linear(WHITE), blend_linear(HUD_PLATE, sky)) >= 4.5);
+            let plate = blend_linear(HUD_PLATE, sky);
+            assert!(contrast(to_linear(WHITE), plate) >= 4.5, "WHITE at {paper} nits");
+            assert!(
+                contrast(to_linear(vd::TEXT_PRIMARY), plate) >= 4.5,
+                "TEXT_PRIMARY detail rows must meet 4.5:1 at {paper} nits"
+            );
+        }
+    }
+
+    #[test]
+    fn detailed_hud_has_no_duplicate_vram_omits_dead_gpu_splits_fg_low1_and_honors_corners_and_specs() {
+        use crate::settings::value;
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+        use crate::telemetry::HudCorner;
+        use larp_ui::primitives::{FramePacket, OutputSpec};
+        use larp_ui::text::TextSystem;
+
+        let boot = Settings::defaults().with(SettingId::PerfHud, value::HUD_EXPANDED);
+        let mut v = OverlayShell::new(boot, display_4k(), 0.0).view();
+        v.hud_vis = 1.0;
+        v.hud_morph = 1.0;
+        v.stats = PerfStats {
+            samples: 60,
+            fps: 240.0,
+            frame_ms: 4.16,
+            gpu_ms: None,
+            cpu_ms: 3.4,
+            low1_fps: 200.0,
+            jitter_ms: 0.2,
+        };
+        v.status = PerfStatus {
+            fg: FgHealth::Active,
+            fg_factor: 4,
+            fg_name: "Skodar",
+            upscaler: "DLSS",
+            vram_used_gb: 0.0,
+            vram_total_gb: 0.0,
+            ram_used_gb: 18.4,
+            specs: Line::format(format_args!("RTX 5090 | v0.7.0 | 3840x2160")),
+            ..PerfStatus::default()
+        };
+
+        let rate = rate_line_with_status(&v.stats, &v.status);
+        assert!(!rate.as_str().contains("VRAM"), "zero VRAM budget must not print: {}", rate.as_str());
+        let (details, len) = hud_details(&v);
+        let lines: Vec<&str> = details[..len].iter().map(Line::as_str).collect();
+        assert_eq!(lines[0], "1% low  50->200 FPS");
+        assert_eq!(lines[1], "CPU  3.4 ms");
+        assert!(lines[2].starts_with("DLSS  |  Skodar 4"), "got: {}", lines[2]);
+        assert!(lines.iter().all(|l| !l.contains("VRAM")), "no duplicate VRAM in details: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("GPU  -")), "no dead GPU - in details: {lines:?}");
+
+        // Without FG active, 1% low is a single FPS number.
+        v.status.fg = FgHealth::Off;
+        v.status.fg_factor = 1;
+        v.stats.gpu_ms = Some(6.2);
+        let (details_no_fg, len_no_fg) = hud_details(&v);
+        assert_eq!(details_no_fg[0].as_str(), "1% low  200 FPS");
+        assert_eq!(details_no_fg[1].as_str(), "GPU  6.2 ms  |  CPU  3.4 ms");
+        assert_eq!(len_no_fg, 3);
+
+        // Compact mode with hud_specs enabled reserves room for the specs strip instead of clipping it.
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        packet.reset(OutputSpec::new(1920, 1080, 1), 1);
+        let mut p = Painter::new(&mut packet, &mut text);
+        v.hud_morph = 0.0;
+        let compact_with_specs = hud_footprint(&mut p, &v).expect("visible");
+        assert_eq!(compact_with_specs.h, HUD_COMPACT_H + HUD_DETAIL_ROW_H);
+
+        // All four corners position cleanly inside screen bounds and bottom HUD never pushes top toast off-screen.
+        for corner in [
+            HudCorner::TopLeft,
+            HudCorner::TopRight,
+            HudCorner::BottomLeft,
+            HudCorner::BottomRight,
+        ] {
+            v.status.hud_corner = corner;
+            v.hud_morph = 1.0;
+            let r = hud_footprint(&mut p, &v).expect("visible");
+            if corner.is_right() {
+                assert!((r.right() - (p.full_w() - HUD_MARGIN)).abs() < 0.01, "{corner:?}: {r:?}");
+            } else {
+                assert!((r.x - HUD_MARGIN).abs() < 0.01, "{corner:?}: {r:?}");
+            }
+            if corner.is_bottom() {
+                assert!((r.bottom() - (p.full_h() - HUD_MARGIN)).abs() < 0.01, "{corner:?}: {r:?}");
+                let lane = ToastLane { center: r.x + r.w * 0.5, avoid: Some(r) };
+                let toast = toast_rect(lane, 300.0, 1.0, 1.0);
+                assert_eq!(toast.y, TOAST_TOP, "{corner:?}: bottom HUD must not push top toast down");
+            } else {
+                assert!((r.y - HUD_MARGIN).abs() < 0.01, "{corner:?}: {r:?}");
+            }
         }
     }
 

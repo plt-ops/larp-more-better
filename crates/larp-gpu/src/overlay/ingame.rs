@@ -6,7 +6,7 @@ use std::time::Instant;
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::input::InputKind;
 use larp_ingame_ui::{
-    DisplayInfo, FgHealth, FrameSample, GamePauseState, InputEvent, OverlayHost, OverlayShell,
+    DisplayInfo, FgHealth, FrameSample, GamePauseState, HudCorner, InputEvent, OverlayHost, OverlayShell,
     PerfStats, PerfStatus, PrewarmLook, PrewarmReport, Replays, Routed, SettingId, Settings, SheetState,
 };
 use larp_ui::primitives::{FramePacket, OutputSpec, Stamp};
@@ -28,10 +28,24 @@ const STATUS_EVERY_S: f64 = 0.5;
 #[cfg(test)]
 static RAM_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
+fn bytes_to_gib(bytes: u64) -> f32 {
+    (bytes as f64 / f64::from(1u32 << 30)) as f32
+}
+
 fn process_ram_gb() -> f32 {
     #[cfg(test)]
     RAM_SAMPLES.fetch_add(1, Relaxed);
-    (crate::host::private_bytes() as f64 / f64::from(1u32 << 30)) as f32
+    bytes_to_gib(crate::host::private_bytes())
+}
+
+fn pack_present_sample(ms: f32, base_ms: f32) -> u64 {
+    u64::from(ms.to_bits()) | (u64::from(base_ms.to_bits()) << 32)
+}
+
+fn unpack_present_sample(raw: u64) -> (f32, f32) {
+    let ms = f32::from_bits(raw as u32);
+    let base_ms = f32::from_bits((raw >> 32) as u32);
+    (ms, base_ms)
 }
 
 const UNKNOWN: u8 = 0;
@@ -522,7 +536,7 @@ fn sample_present(t: u64, shown_frames: u32) {
     let dt_ms = (t - last) as f32 / 1.0e6;
     let ms = dt_ms / shown_frames.max(1) as f32;
     let at = PRESENT.head.load(Relaxed);
-    PRESENT.ring[(at % SAMPLES as u64) as usize].store(u64::from(ms.to_bits()), Relaxed);
+    PRESENT.ring[(at % SAMPLES as u64) as usize].store(pack_present_sample(ms, dt_ms), Relaxed);
     PRESENT.head.store(at + 1, Release);
 }
 
@@ -958,11 +972,12 @@ impl Ingame {
         let from = self.drained.max(head.saturating_sub(SAMPLES as u64));
         let busy = crate::overlay::perf::busy_share();
         for at in from..head {
-            let ms = f32::from_bits(PRESENT.ring[(at % SAMPLES as u64) as usize].load(Relaxed) as u32);
+            let (ms, base_ms) = unpack_present_sample(PRESENT.ring[(at % SAMPLES as u64) as usize].load(Relaxed));
             if ms.is_finite() && ms > 0.0 {
+                let gpu_interval_ms = if base_ms.is_finite() && base_ms > 0.0 { base_ms } else { ms };
                 self.shell.push_frame_sample(FrameSample {
                     frame_ms: ms,
-                    gpu_ms: busy.map(|b| ms * b),
+                    gpu_ms: busy.map(|b| gpu_interval_ms * b),
                     cpu_ms: larp_core::flight::last_cpu_ms(),
                 });
             }
@@ -1000,7 +1015,7 @@ impl Ingame {
         };
         let (vram_used_gb, vram_total_gb) = host
             .video_memory()
-            .map_or((0.0, 0.0), |[budget, used, ..]| (used as f32 / 1.0e9, budget as f32 / 1.0e9));
+            .map_or((0.0, 0.0), |[budget, used, ..]| (bytes_to_gib(used), bytes_to_gib(budget)));
         let hdr = crate::hdr::hdr_active();
         let specs = if hud_specs_enabled() {
             let (gpu_name, driver) = detected_gpu_specs().unwrap_or_else(|| host.adapter_specs());
@@ -1018,6 +1033,7 @@ impl Ingame {
         } else {
             larp_ingame_ui::line::Line::new()
         };
+        let (right, bottom) = crate::overlay::panels::sides();
         self.shell.set_perf_status(PerfStatus {
             fg,
             fg_factor,
@@ -1030,6 +1046,7 @@ impl Ingame {
             vram_total_gb,
             ram_used_gb: process_ram_gb(),
             specs,
+            hud_corner: HudCorner::from_sides(right, bottom),
         });
         let base = self.host.current_display_info();
         self.shell.set_display_info(DisplayInfo { width: target.width, height: target.height, hdr, ..base });

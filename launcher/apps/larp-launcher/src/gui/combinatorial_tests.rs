@@ -1118,7 +1118,7 @@ fn fluxer_dirty_v053_v060_folder_migration_preserves_saves_and_quarantines_shade
     let mut a = open(root)?;
     let report = a.migration.as_ref().context("migration notice")?;
     assert!(report.migrated && report.tree_tess_carryover);
-    assert_eq!(report.dropped_dead_keys, 8); // Launcher pacing migrates to display.frame_pacing.
+    assert_eq!(report.dropped_dead_keys, 7); // Launcher pacing -> display.frame_pacing; dark_edges -> graphics.vignette.
     let archive = report.archived_dir.as_ref().context("legacy archive")?;
     assert_eq!(fs::read_to_string(archive.join("options.ini"))?, options);
     assert!(!root.join("options.ini").exists());
@@ -1132,6 +1132,7 @@ fn fluxer_dirty_v053_v060_folder_migration_preserves_saves_and_quarantines_shade
         );
     }
     assert_eq!(a.cfg.display.frame_pacing, "manual");
+    assert!(!a.cfg.graphics.vignette);
     assert!(a.cfg.graphics.tree_tessellation_enabled);
 
     let quarantine = a

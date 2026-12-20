@@ -403,9 +403,13 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "streamline",
         title: "Frame gen backend",
-        help: "Chooses the frame generation backend on the next start. Skodar and Frame Warp take priority over NVIDIA Streamline.",
+        help: "Chooses the DLSS frame generation backend on the next start. Auto picks NVIDIA Streamline for DLSS FG; Skodar and Frame Warp take priority.",
         section: Section::Advanced,
-        kind: Kind::Choice(&[("off", "Auto (Skodar)"), ("on", "NVIDIA Streamline")]),
+        kind: Kind::Choice(&[
+            ("auto", "Auto"),
+            ("on", "On (Streamline)"),
+            ("off", "Off (NGX / Legacy)"),
+        ]),
         get: |c| c.graphics.streamline.clone(),
         set: |c, v| c.graphics.streamline = v.into(),
     },
@@ -838,6 +842,20 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.ui.perf_overlay = v.into(),
     },
     Row {
+        key: "panel_corner",
+        title: "HUD corner",
+        help: "Screen corner for the F9 performance HUD and Shift+F9 panel.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[
+            ("top-left", "Top-left"),
+            ("top-right", "Top-right"),
+            ("bottom-left", "Bottom-left"),
+            ("bottom-right", "Bottom-right"),
+        ]),
+        get: |c| c.ui.panel_corner.clone(),
+        set: |c, v| c.ui.panel_corner = v.into(),
+    },
+    Row {
         key: "hud_specs",
         title: "Show hardware specs on HUD",
         help: "Adds GPU, driver, build and resolution to the performance HUD.",
@@ -890,7 +908,6 @@ impl Row {
             }
             Kind::Slider { unit, .. } => format!("{raw}{unit}"),
             Kind::Choice(_) if self.key == "dlss_preset" && raw == "j" => "J".into(),
-            Kind::Choice(_) if self.key == "streamline" && raw == "auto" => "Automatic (legacy)".into(),
             Kind::FrameRate => FRAME_RATES
                 .iter()
                 .find(|(v, _)| *v == raw)

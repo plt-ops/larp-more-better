@@ -386,12 +386,28 @@ unsafe extern "system" fn ui_fade_set(obj: usize, channel: u32, duration: f32) {
     unsafe { original(obj, channel, adjusted) };
 }
 
+fn sync_update_open_state(preview: Option<&Preview>, component: *mut u8) -> bool {
+    let provider = component.wrapping_add(COMPONENT_PROVIDER) as usize;
+    let is_open = preview.is_some_and(|preview| {
+        preview.provider() == Some(provider) && preview.settings_active(provider)
+    });
+    SETTINGS_OPEN_ACTIVE.store(is_open, Ordering::Release);
+    super::sync_menu_fg_pause();
+    is_open
+}
+
 unsafe extern "system" fn update(component: *mut u8) {
     let original =
         unsafe { std::mem::transmute::<usize, Lifecycle>(ORIGINAL_UPDATE.load(Ordering::Acquire)) };
     unsafe { original(component) };
-    SETTINGS_OPEN_ACTIVE.store(true, Ordering::Release);
-    super::sync_menu_fg_pause();
+    if !sync_update_open_state(installed(), component) {
+        if let Some(preview) =
+            installed().filter(|preview| preview.active() || preview.has_hidden_backdrop())
+        {
+            unsafe { preview.reset() };
+        }
+        return;
+    }
     let provider = component.wrapping_add(COMPONENT_PROVIDER) as usize;
     if !larp_gpu::frame::window_focused() {
         larp_gpu::frame::heal_window_focus();
@@ -428,6 +444,7 @@ unsafe extern "system" fn close(provider: *mut u8) {
     let original =
         unsafe { std::mem::transmute::<usize, Lifecycle>(ORIGINAL_CLOSE.load(Ordering::Acquire)) };
     unsafe { original(provider) };
+    super::sync_menu_fg_pause();
 }
 
 unsafe extern "system" fn hdr_predicate() -> u8 {
@@ -872,5 +889,82 @@ backdrop_hide_ids = ["0x14f5fcdc", "0x04260720", "0x914c47bc", "0xaaaa1111"]"#,
         assert!(!preview_dyn.postfx_stopped.load(Ordering::Relaxed));
         assert_eq!(STOPS.with(Cell::get), 1);
         assert_eq!(STARTS.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn update_when_closed_clears_settings_open_and_fg_pause() {
+        unsafe extern "system" fn noop_update(_component: *mut u8) {}
+        unsafe extern "system" fn mock_provider_setter(field: *mut u8, value: u8, _flags: u32) {
+            unsafe { field.write(value) };
+        }
+        unsafe extern "system" fn mock_subscreen(_: *const u8, _: u16, out: *mut u32, _: u32) {
+            unsafe { out.write(SETTINGS_SCREEN) };
+        }
+
+        struct Cleanup(usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                ORIGINAL_UPDATE.store(self.0, Ordering::Release);
+                SETTINGS_OPEN_ACTIVE.store(false, Ordering::Release);
+                larp_gpu::slfg::set_menu_fg_pause(false);
+                larp_gpu::slfg::set_menu_fg_pause_enabled_override(None);
+            }
+        }
+
+        let _dev_lock = dev_override::test_lock();
+        let prev_orig = ORIGINAL_UPDATE.swap(noop_update as *const () as usize, Ordering::AcqRel);
+        let _cleanup = Cleanup(prev_orig);
+
+        larp_gpu::slfg::set_menu_fg_pause_enabled_override(Some(true));
+
+        let base = 0x14000_0000usize;
+        let mut component = Box::new([0u8; COMPONENT_PROVIDER + PROVIDER_LEN]);
+        let p = unsafe { component.as_mut_ptr().add(COMPONENT_PROVIDER) };
+        unsafe {
+            (component.as_mut_ptr() as *mut usize).write(base + COMPONENT_VT);
+            component.as_mut_ptr().add(COMPONENT_STATE).write(0);
+            (p as *mut usize).write(base + PROVIDER_VT0);
+            (p.add(8) as *mut usize).write(base + PROVIDER_VT8);
+        }
+        let mut published = Box::new(p as usize);
+        let entries = Box::new([0u64; 2]);
+        let manager = Box::new([0usize, 0, 0, 0, entries.as_ptr() as usize, 1]);
+        let manager_slot = Box::new(manager.as_ptr() as usize);
+        let preview = Preview::new(
+            base,
+            (&*published as *const usize) as usize,
+            (&*manager_slot as *const usize) as usize,
+            mock_provider_setter,
+            mock_subscreen,
+        );
+
+        // 1. Direct update() detour call when closed (no active Settings) clears stale flag & FG pause.
+        SETTINGS_OPEN_ACTIVE.store(true, Ordering::Release);
+        larp_gpu::slfg::set_menu_fg_pause(true);
+        unsafe { update(component.as_mut_ptr()) };
+        assert!(!settings_open());
+        assert!(!larp_gpu::slfg::menu_fg_pause_active());
+
+        // 2. Live Preview with COMPONENT_STATE != COMPONENT_ACTIVE (0 and 1) clears stale flag & FG pause.
+        for inactive_state in [0u8, 1u8] {
+            unsafe { component.as_mut_ptr().add(COMPONENT_STATE).write(inactive_state) };
+            SETTINGS_OPEN_ACTIVE.store(true, Ordering::Release);
+            larp_gpu::slfg::set_menu_fg_pause(true);
+            assert!(!sync_update_open_state(Some(&preview), component.as_mut_ptr()));
+            assert!(!settings_open());
+            assert!(!larp_gpu::slfg::menu_fg_pause_active());
+        }
+
+        // 3. Active Settings (COMPONENT_STATE == COMPONENT_ACTIVE and published provider match) pauses FG.
+        unsafe { component.as_mut_ptr().add(COMPONENT_STATE).write(COMPONENT_ACTIVE) };
+        assert!(sync_update_open_state(Some(&preview), component.as_mut_ptr()));
+        assert!(settings_open());
+        assert!(larp_gpu::slfg::menu_fg_pause_active());
+
+        // 4. After close clears published provider slot (DAT_1478aef40 = 0), syncing clears FG pause.
+        *published = 0;
+        assert!(!sync_update_open_state(Some(&preview), component.as_mut_ptr()));
+        assert!(!settings_open());
+        assert!(!larp_gpu::slfg::menu_fg_pause_active());
     }
 }

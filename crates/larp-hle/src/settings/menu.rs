@@ -949,6 +949,27 @@ pub(super) fn toggle_first_person(s: &mut State) {
     }
 }
 
+/// Controller camera-shortcut toggle: switches first-person for the current
+/// session only so tapping a pad shortcut never writes `first_person = true`
+/// into `lmb.toml` / `settings.ini` for the next launch.
+pub(super) fn toggle_first_person_session(s: &mut State) {
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) else {
+        return;
+    };
+    if opt_lock(s, o).is_some() {
+        return;
+    }
+    let was = s.opts[o].text(s.opts[o].wanted);
+    let to = Some(usize::from(!crate::firstperson::on()));
+    let _ = apply_pick(s, o, to);
+    println!(
+        "settings       pad: {} {} -> {}, session only (not written)",
+        s.opts[o].def.key,
+        was,
+        s.opts[o].text(to),
+    );
+}
+
 pub(super) fn apply_pick(s: &mut State, o: usize, to: Pick) -> When {
     if opt_lock(s, o).is_some() {
         return s.opts[o].when(s.live);
@@ -1563,5 +1584,42 @@ mod release_tests {
         assert_eq!(persisted_mixed_input_value(false, Pad), None);
         assert_eq!(super::super::parse_dof_value("on"), Some(true));
         assert_eq!(super::super::parse_dof_value("off"), Some(false));
+    }
+
+    #[test]
+    fn pad_first_person_toggle_is_session_only_and_does_not_persist() {
+        let _guard = crate::firstperson::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::firstperson::set(false);
+
+        let mut probe = super::super::MenuProbe::new();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-fp-session-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        probe.0.path = path.clone();
+
+        let fp_idx = probe
+            .0
+            .opts
+            .iter()
+            .position(|o| o.def.target == Target::FirstPerson)
+            .expect("first_person option");
+
+        toggle_first_person_session(&mut probe.0);
+        assert!(crate::firstperson::on());
+        assert_eq!(probe.0.opts[fp_idx].wanted, Some(1));
+        assert_eq!(probe.0.opts[fp_idx].running, Some(1));
+        assert!(!path.exists(), "session-only toggle must not write settings file");
+        assert!(!probe.0.file.text().contains("first_person"));
+
+        toggle_first_person_session(&mut probe.0);
+        assert!(!crate::firstperson::on());
+        assert_eq!(probe.0.opts[fp_idx].wanted, Some(0));
+        assert!(!path.exists(), "session-only toggle off must not write settings file");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

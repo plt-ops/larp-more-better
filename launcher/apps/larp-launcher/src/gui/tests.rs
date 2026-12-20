@@ -727,7 +727,11 @@ fn rc1_graphics_rows_use_native_labels_and_choices() {
     }
     assert_eq!(
         ROWS[key("streamline")].choices(),
-        [("off", "Auto (Skodar)"), ("on", "NVIDIA Streamline")]
+        [
+            ("auto", "Auto"),
+            ("on", "On (Streamline)"),
+            ("off", "Off (NGX / Legacy)"),
+        ]
     );
     assert_eq!(
         ROWS[key("dlss_preset")].choices(),
@@ -761,23 +765,34 @@ fn controller_polish_rows_edit_and_save() -> Result<()> {
         ("pad_first_person", "First-Person shortcut", Section::Controls),
         ("ds_touchpad_map", "DualSense touchpad map", Section::DualSense),
         ("pad_chord", "Start + Select F10 chord", Section::Overlay),
+        ("panel_corner", "HUD corner", Section::Overlay),
     ] {
         let row = ROWS[key(name)];
         assert_eq!((row.title, row.section), (title, section));
     }
     assert!(ROWS[key("pad_chord")].help.contains("lag-free"));
+    assert_eq!(
+        ROWS[key("panel_corner")].choices(),
+        [
+            ("top-left", "Top-left"),
+            ("top-right", "Top-right"),
+            ("bottom-left", "Bottom-left"),
+            ("bottom-right", "Bottom-right"),
+        ]
+    );
 
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     assert!(saved(&a)?.ui.pad_chord);
     click(&mut a, NAV + 3)?;
     frame(&mut a)?;
-    assert_eq!(a.value_label(key("pad_first_person")), "L3 + R3");
+    assert_eq!(a.value_label(key("pad_first_person")), "Off");
     for name in [
         "prompts",
         "prompts",
         "prompts",
         "first_person",
+        "pad_first_person",
         "pad_first_person",
         "ds_touchpad_map",
     ] {

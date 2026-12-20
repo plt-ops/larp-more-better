@@ -65,6 +65,22 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+/// Resource and/or direct-slab lease displaced from a [`HostHeap`] slot,
+/// retired together after releasing descriptor stripe locks.
+struct DisplacedKeep {
+    _resource: Option<ID3D12Resource>,
+    _direct_lease: Option<std::sync::Arc<crate::directslab::DirectLease>>,
+}
+
+impl DisplacedKeep {
+    fn resource(resource: ID3D12Resource) -> Self {
+        Self {
+            _resource: Some(resource),
+            _direct_lease: None,
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     paging_id: u64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -119,6 +135,12 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Direct-slab leases held by title slots (`0..count`) so mirrored buffer
+    /// descriptors keep their slab slice alive until overwritten or cleared,
+    /// instead of permanently pinning the slice as `exported`. Empty (zero
+    /// lock traffic) when `LARP_FED_DIRECT` is off.
+    direct_leases: Mutex<crate::host::FastMap<u32, std::sync::Arc<crate::directslab::DirectLease>>>,
+    direct_lease_count: std::sync::atomic::AtomicUsize,
     preserved: Box<[AtomicU64]>,
     preserved_nulls: Mutex<crate::host::FastMap<u32, (NullDesc, u8)>>,
     /// Where the search for free dynamic slots starts, and which are taken
@@ -1095,6 +1117,8 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            direct_leases: Mutex::new(crate::host::FastMap::default()),
+            direct_lease_count: std::sync::atomic::AtomicUsize::new(0),
             preserved: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
             preserved_nulls: Mutex::new(crate::host::FastMap::default()),
             // (A view heap's first dynamic slot is the heap view's for good:
@@ -2095,7 +2119,7 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake_displaced(&self, index: u32) -> Option<ID3D12Resource> {
+    fn unmake_displaced(&self, index: u32) -> Option<DisplacedKeep> {
         let slot = self.made.get(index as usize)?;
         let key = slot.swap(0, std::sync::atomic::Ordering::AcqRel);
         if key == 0 {
@@ -2351,7 +2375,7 @@ impl HostHeap {
         self.preserved_nulls.lock().unwrap_or_else(|e| e.into_inner()).remove(&index)
     }
 
-    fn drop_preserved(&self, index: u32) -> Option<ID3D12Resource> {
+    fn drop_preserved(&self, index: u32) -> Option<DisplacedKeep> {
         if self.preserved.get(index as usize)?.swap(0, Ordering::Relaxed) == 0 {
             return None;
         }
@@ -2379,11 +2403,11 @@ impl HostHeap {
     /// Makes slot `index` read nothing (a null view, or a plain sampler) and
     /// returns any displaced resource so callers holding a descriptor stripe
     /// lock can retire it after releasing the lock.
-    fn make_null_displaced(&self, index: u32) -> Option<ID3D12Resource> {
+    fn make_null_displaced(&self, index: u32) -> Option<DisplacedKeep> {
         self.make_null_displaced_as(index, &NullDesc::Shader(null_view_desc()))
     }
 
-    fn make_null_displaced_as(&self, index: u32, null: &NullDesc) -> Option<ID3D12Resource> {
+    fn make_null_displaced_as(&self, index: u32, null: &NullDesc) -> Option<DisplacedKeep> {
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -2410,9 +2434,13 @@ impl HostHeap {
         index >= self.count
     }
 
-    /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
-    /// shows, for the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource
+    /// (and any direct-slab slice lease) it shows, for the list to hold.
+    pub(crate) fn make_held(
+        &self,
+        index: u32,
+        view: &View,
+    ) -> Option<(ID3D12Resource, Option<std::sync::Arc<crate::directslab::DirectLease>>)> {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -2420,10 +2448,10 @@ impl HostHeap {
         }
         // A sampler's record in a view heap is never made (`sampler_in_views`):
         // the null-view path below covers it.
-        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
-            None
+        let (kept, direct_lease) = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+            (None, None)
         } else {
-            make(view, self.cpu(index))
+            crate::directslab::capture_view_lease(|| make(view, self.cpu(index)))
         };
         if kept.is_none() {
             null_for(view, self.cpu(index));
@@ -2436,7 +2464,7 @@ impl HostHeap {
         if let Some(Some(resource)) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        kept.flatten()
+        kept.flatten().map(|resource| (resource, direct_lease))
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
@@ -2458,32 +2486,65 @@ impl HostHeap {
     /// Install the new hold before publishing the slot. A running submission
     /// may still read the displaced resource, so the caller must retire it
     /// (preferably after dropping any descriptor stripe lock).
-    fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+    fn replace_direct_lease(
+        &self,
+        index: u32,
+        lease: Option<std::sync::Arc<crate::directslab::DirectLease>>,
+    ) -> Option<std::sync::Arc<crate::directslab::DirectLease>> {
+        if lease.is_none() && self.direct_lease_count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut map = self.direct_leases.lock().unwrap_or_else(|e| e.into_inner());
+        let old = match lease {
+            Some(new_lease) => {
+                if map.get(&index).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &new_lease)) {
+                    return None;
+                }
+                map.insert(index, new_lease)
+            }
+            None => map.remove(&index),
+        };
+        self.direct_lease_count.store(map.len(), Ordering::Relaxed);
+        old
+    }
+
+    fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<DisplacedKeep> {
         use windows::core::Interface;
         self.forget_preserved(index);
+        let clear_lease = resource.is_none();
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if let Some(slot) = self.kept.get(index as usize) {
+        let old_res = if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             match (&*kept, &resource) {
-                (Some(k), Some(r)) if k.as_raw() == r.as_raw() => return None,
-                (None, None) => return None,
-                _ => {}
-            }
-            let old = std::mem::replace(&mut *kept, resource);
-            if let Some(pool) = &self.fast_pool && let Some(slot) = index.checked_sub(self.dynamic_base) {
-                if kept.is_some() {
-                    pool.mark_kept(slot);
-                } else {
-                    pool.clear_kept(slot);
+                (Some(k), Some(r)) if k.as_raw() == r.as_raw() => None,
+                (None, None) => None,
+                _ => {
+                    let old = std::mem::replace(&mut *kept, resource);
+                    if let Some(pool) = &self.fast_pool && let Some(slot) = index.checked_sub(self.dynamic_base) {
+                        if kept.is_some() {
+                            pool.mark_kept(slot);
+                        } else {
+                            pool.clear_kept(slot);
+                        }
+                    }
+                    old
                 }
             }
-            drop(kept);
-            return old;
-        }
-        None
+        } else {
+            None
+        };
+        let old_lease = if clear_lease {
+            self.replace_direct_lease(index, None)
+        } else {
+            None
+        };
+        (old_res.is_some() || old_lease.is_some()).then_some(DisplacedKeep {
+            _resource: old_res,
+            _direct_lease: old_lease,
+        })
     }
 
     /// Like [`HostHeap::keep_shown`], returning any displaced resource so callers
@@ -3059,7 +3120,8 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             let mut kept_in_slot = false;
-            let mut displaced: Option<ID3D12Resource> = None;
+            let mut displaced: Option<DisplacedKeep> = None;
+            let mut direct_lease: Option<std::sync::Arc<crate::directslab::DirectLease>> = None;
             let mut event_unshown = false;
             let mut paging = PagingAttempt {
                 nonblocking: retry.is_some(),
@@ -3101,8 +3163,16 @@ impl HostHeap {
                 None
             } else {
                 kept_in_slot = true;
-                make_into(resolved.as_ref().unwrap_or(&view), self.cpu(index), KeepSink::Heap(self, index, &mut displaced), &mut paging)
-                    .map(|shift| (None, shift))
+                let (made, captured_lease) = crate::directslab::capture_view_lease(|| {
+                    make_into(
+                        resolved.as_ref().unwrap_or(&view),
+                        self.cpu(index),
+                        KeepSink::Heap(self, index, &mut displaced),
+                        &mut paging,
+                    )
+                });
+                direct_lease = captured_lease;
+                made.map(|shift| (None, shift))
             };
             let preserve = kept.is_none()
                 && kept_in_slot
@@ -3171,7 +3241,8 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
-            if !skip_keep_none && !(kept_in_slot && kept_res.is_some()) {
+            let has_kept = kept_res.is_some();
+            if !skip_keep_none && !(kept_in_slot && has_kept) {
                 if let Some(old) = self.replace_kept(index, kept_res.flatten()) {
                     if let Some(prev) = displaced.replace(old) {
                         // Should never happen (kept_in_slot didn't populate on None),
@@ -3180,6 +3251,12 @@ impl HostHeap {
                     }
                 }
             }
+            let displaced_lease = if !preserve {
+                let new_lease = if has_kept { direct_lease } else { None };
+                self.replace_direct_lease(index, new_lease)
+            } else {
+                None
+            };
             if preserve {
                 self.preserve(index, key, &view);
             }
@@ -3217,6 +3294,9 @@ impl HostHeap {
                 crate::host::retire(old);
             }
             if let Some(old) = displaced {
+                crate::host::retire_release(0, old);
+            }
+            if let Some(old) = displaced_lease {
                 crate::host::retire_release(0, old);
             }
         }
@@ -4248,7 +4328,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
 /// and `retire` when the slot already holds the same pointer), or cloned out
 /// for a list-held single slot.
 enum KeepSink<'a> {
-    Heap(&'a HostHeap, u32, &'a mut Option<ID3D12Resource>),
+    Heap(&'a HostHeap, u32, &'a mut Option<DisplacedKeep>),
     Out(&'a mut Kept),
 }
 
@@ -4257,7 +4337,7 @@ impl KeepSink<'_> {
         match self {
             KeepSink::Heap(heap, index, displaced) => {
                 if let Some(old) = heap.replace_kept_shown(index, resource) {
-                    if let Some(prev) = displaced.replace(old) {
+                    if let Some(prev) = displaced.replace(DisplacedKeep::resource(old)) {
                         crate::host::retire_release(0, prev);
                     }
                 }

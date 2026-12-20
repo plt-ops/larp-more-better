@@ -31,7 +31,6 @@ pub const DEAD_OPTION_KEYS: &[&str] = &[
     "copy_in_place",
     "cpu_qos",
     "d3d12_background",
-    "dark_edges",
     "defer_discards",
     "defer_lists",
     "ds_create",
@@ -305,6 +304,8 @@ fn migrate_from_legacy_locked(
         to_archive.push((options_path, "options.ini".into()));
         let vals = ini.all_values();
         let mut saw_auto_pacing = false;
+        let mut explicit_vignette: Option<bool> = None;
+        let mut legacy_dark_edges: Option<bool> = None;
         for (raw_k, raw_v) in &vals {
             let k = raw_k.to_ascii_lowercase();
             let v = raw_v.trim();
@@ -525,8 +526,12 @@ fn migrate_from_legacy_locked(
                 }
                 "vignette" => {
                     if let Some(b) = parse_bool_str(v) {
-                        cfg.graphics.vignette = b;
-                        report.migrated_keys.push("graphics.vignette".into());
+                        explicit_vignette = Some(b);
+                    }
+                }
+                "dark_edges" => {
+                    if let Some(b) = parse_bool_str(v) {
+                        legacy_dark_edges = Some(b);
                     }
                 }
                 "launcher_heatwave" | "heatwave" => {
@@ -729,6 +734,10 @@ fn migrate_from_legacy_locked(
                     report.dropped_dead_keys += 1;
                 }
             }
+        }
+        if let Some(b) = explicit_vignette.or(legacy_dark_edges) {
+            cfg.graphics.vignette = b;
+            report.migrated_keys.push("graphics.vignette".into());
         }
         if saw_auto_pacing {
             cfg.display.vsync = false;
@@ -1256,11 +1265,12 @@ dlc_old = 1
         assert!(cfg.display.hdr);
         assert_eq!(cfg.display.hdr_tonemap, "game");
         assert_eq!(cfg.graphics.movies, "off");
+        assert!(!cfg.graphics.vignette, "legacy dark_edges = off must migrate to graphics.vignette = false");
         assert!(cfg.graphics.tree_tessellation_enabled);
         assert_eq!(cfg.graphics.game["texture_quality"], "ultra");
         assert!(!cfg.graphics.game.contains_key("sync_interval"));
         assert!(cfg.controls.first_person && !cfg.graphics.game.contains_key("first_person"));
-        assert_eq!(cfg.controls.pad_first_person, "stick_clicks");
+        assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(!cfg.controls.ds_speaker);
         assert!(!cfg.controls.ds_police_radio);
         assert!(cfg.controls.keyboard_driving);
@@ -1284,11 +1294,41 @@ dlc_old = 1
     }
 
     #[test]
+    fn migration_maps_legacy_dark_edges_to_graphics_vignette() -> Result<()> {
+        for (ini_body, expected, expect_migrated) in [
+            ("dark_edges = off\n", false, true),
+            ("dark_edges = 0\n", false, true),
+            ("dark_edges = false\n", false, true),
+            ("dark_edges = on\n", true, true),
+            ("dark_edges = 1\n", true, true),
+            ("dark_edges = true\n", true, true),
+            // Explicit vignette takes precedence regardless of key order.
+            ("dark_edges = off\nvignette = on\n", true, true),
+            ("vignette = off\ndark_edges = on\n", false, true),
+            // Unrecognized value leaves default true untouched.
+            ("dark_edges = maybe\n", true, false),
+        ] {
+            let d = tempfile::tempdir()?;
+            fs::write(d.path().join("options.ini"), ini_body)?;
+            let (cfg, report) = migrate_if_needed(d.path())?;
+            assert_eq!(cfg.graphics.vignette, expected, "ini={ini_body:?}");
+            assert_eq!(
+                report.migrated_keys.iter().any(|k| k == "graphics.vignette"),
+                expect_migrated,
+                "ini={ini_body:?}"
+            );
+            assert!(!is_dead_option_key("dark_edges"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn migration_preserves_only_explicit_shortcut_choices() -> Result<()> {
         for (legacy, expected) in [
-            ("", "stick_clicks"),
-            ("pad_first_person = default", "stick_clicks"),
+            ("", "off"),
+            ("pad_first_person = default", "off"),
             ("pad_first_person = Off", "off"),
+            ("pad_first_person = stick_clicks", "stick_clicks"),
             ("pad_first_person = steam_grip", "steam_grip"),
         ] {
             let d = tempfile::tempdir()?;

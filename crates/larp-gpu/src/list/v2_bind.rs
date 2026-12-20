@@ -262,6 +262,37 @@ impl SentPoint {
         self.const_valid |= range_mask(base, len);
         Some((0, len))
     }
+
+    #[cold]
+    pub(crate) fn patch_constant_dword(
+        &mut self,
+        param: u32,
+        const_kind: u8,
+        index: u32,
+        value: u32,
+    ) -> bool {
+        let p = param as usize;
+        let idx = index as usize;
+        if p < MAX_ROOT_PARAMS {
+            let bit = 1u64 << p;
+            if self.param_valid & bit != 0
+                && self.const_alloc & bit != 0
+                && self.slot_kinds[p] == const_kind
+                && idx < self.const_len[p] as usize
+            {
+                let at = self.const_base[p] as usize + idx;
+                let vbit = 1u64 << at;
+                if self.const_valid & vbit != 0 && self.const_values[at] == value {
+                    return false;
+                }
+                self.const_values[at] = value;
+                self.const_valid |= vbit;
+                return true;
+            }
+            self.param_valid &= !bit;
+        }
+        true
+    }
 }
 
 /// Content key for one bound render target view. Keyed by resolved host resource,
@@ -461,6 +492,23 @@ impl FastSent {
             self.elisions.constants += 1;
         }
         span
+    }
+
+    #[cold]
+    pub(crate) fn patch_constant_dword(
+        &mut self,
+        compute: bool,
+        param: u32,
+        const_kind: u8,
+        index: u32,
+        value: u32,
+    ) -> bool {
+        let emit = self.points[usize::from(compute)].patch_constant_dword(param, const_kind, index, value);
+        #[cfg(test)]
+        if !emit {
+            self.elisions.constants += 1;
+        }
+        emit
     }
 }
 
@@ -664,5 +712,22 @@ mod tests {
         assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
         sent.invalidate_root_views();
         assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
+    }
+
+    #[test]
+    fn fast_sent_patch_constant_dword_updates_and_dedups() {
+        let mut sent = FastSent::new();
+        let const_kind = 5u8;
+        assert_eq!(sent.check_and_update_constants(false, 0, const_kind, &[10, 20, 30, 40]), Some((0, 4)));
+        // Same value is deduped.
+        assert!(!sent.patch_constant_dword(false, 0, const_kind, 2, 30));
+        // New value emits and updates cached dword.
+        assert!(sent.patch_constant_dword(false, 0, const_kind, 2, 99));
+        // Repeating the patched value is deduped.
+        assert!(!sent.patch_constant_dword(false, 0, const_kind, 2, 99));
+        // Whole-slice check sees the patched value without re-emitting.
+        assert_eq!(sent.check_and_update_constants(false, 0, const_kind, &[10, 20, 99, 40]), None);
+        // Uncached param emits and stays safe.
+        assert!(sent.patch_constant_dword(false, 7, const_kind, 0, 123));
     }
 }

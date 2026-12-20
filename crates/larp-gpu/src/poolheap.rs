@@ -360,9 +360,34 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
+/// Whether an alias-pool texture must stay on its own non-pooled backing so
+/// `gbuffer::keeps_guide_layout` holds (`pooled == false`) while DLSS Ray
+/// Reconstruction is active/requested.
+fn exempt_rr_guide(rr_needed: bool, object: Option<usize>, desc: &D3D12_RESOURCE_DESC) -> bool {
+    if !rr_needed {
+        return false;
+    }
+    if object.is_some_and(|obj| crate::gbuffer::guide_slot(obj).is_some()) {
+        return true;
+    }
+    crate::gbuffer::is_guide_target_desc(
+        desc.Dimension.0 as u32,
+        desc.Width,
+        desc.Height,
+        desc.DepthOrArraySize,
+        desc.MipLevels,
+        desc.SampleDesc.Count,
+        desc.Format.0 as u32,
+        desc.Flags.0 as u32,
+    )
+}
+
 pub(crate) fn texture(
     object: usize, address: usize, desc: &D3D12_RESOURCE_DESC,
 ) -> Option<(Where, D3D12_RESOURCE_FLAGS)> {
+    if exempt_rr_guide(crate::dlss::rr_guides_needed(), Some(object), desc) {
+        return None;
+    }
     let found = place(address, Some(object), desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -608,6 +633,57 @@ mod replaced_tests {
         s.check_lingering(due + CHECK_LINGERING_MS);
         assert!(s.lingering.is_empty());
         assert_eq!(s.lingering_due, 0);
+    }
+
+    #[test]
+    fn rr_guide_exemption_skips_gbuffer_guides_only_when_rr_needed() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let gbuffer_rt = |format, width, height, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let albedo = gbuffer_rt(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let specular = gbuffer_rt(DXGI_FORMAT_R8G8B8A8_UNORM, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let typeless = gbuffer_rt(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            2224,
+            1248,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        );
+        let motion = gbuffer_rt(DXGI_FORMAT_R16G16_FLOAT, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let hdr = gbuffer_rt(DXGI_FORMAT_R16G16B16A16_FLOAT, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let small = gbuffer_rt(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let buf = buffer_desc(1 << 20);
+
+        // When DLSS-RR is not active/requested, nothing is exempted from alias-pool sharing.
+        assert!(!exempt_rr_guide(false, None, &albedo));
+        assert!(!exempt_rr_guide(false, None, &specular));
+        assert!(!exempt_rr_guide(false, None, &typeless));
+
+        // When DLSS-RR is needed, RGBA8 scene-sized guide targets stay non-pooled while other pool members keep sharing.
+        assert!(exempt_rr_guide(true, None, &albedo));
+        assert!(exempt_rr_guide(true, None, &specular));
+        assert!(exempt_rr_guide(true, None, &typeless));
+        assert!(!exempt_rr_guide(true, None, &motion));
+        assert!(!exempt_rr_guide(true, None, &hdr));
+        assert!(!exempt_rr_guide(true, None, &small));
+        assert!(!exempt_rr_guide(true, None, &buf));
+
+        // A live bound guide target is also exempted by object identity regardless of size.
+        let _watch = crate::gbuffer::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::gbuffer::watch(true);
+        crate::gbuffer::set_guide_targets_for_test([0x1000, 0x2000, 0x3000]);
+        assert!(exempt_rr_guide(true, Some(0x3000), &small));
+        assert!(!exempt_rr_guide(true, Some(0x4000), &small));
+        crate::gbuffer::watch(false);
+        crate::gbuffer::clear();
     }
 
     /// A replaced layout stays until nothing is placed in its heaps,
@@ -1232,6 +1308,8 @@ fn lay_out(
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let tier = options.TiledResourcesTier.0;
+    let rr_needed = crate::dlss::rr_guides_needed();
+    let mut rr_exempt = 0usize;
     let mut ones = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
@@ -1239,6 +1317,10 @@ fn lay_out(
         // Use the newest registration. Earlier layouts are still tied to
         // their original objects by Place::object.
         let Some(m) = at.last() else { continue };
+        if exempt_rr_guide(rr_needed, Some(m.object), &m.desc) {
+            rr_exempt += 1;
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut its: Vec<[usize; 2]> = Vec::new();
         for page in under(address, m.end) {
@@ -1285,6 +1367,9 @@ fn lay_out(
             bytes: (m.end - address) as u64,
             spans,
         });
+    }
+    if ones.is_empty() {
+        return Err(Why::Room);
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     let figures = crate::cardmem::figures();
@@ -1457,6 +1542,12 @@ fn lay_out(
             object: o.member.object, heap: o.heap, offset: offsets[i], desc: o.member.desc, flags: o.desc.Flags, tiles,
         }))
         .collect();
+    if rr_exempt != 0 {
+        tracing::info!(
+            rr_exempt,
+            "alias pool: exempted G-buffer guide targets from shared backing for DLSS Ray Reconstruction"
+        );
+    }
     Ok(Layout { range, placement, heaps, places, heap_bytes: held, own_bytes: own, lifetimes })
 }
 

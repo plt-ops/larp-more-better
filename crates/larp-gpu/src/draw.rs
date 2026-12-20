@@ -888,7 +888,12 @@ type InputKey = ((u64, u64), u64, u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
-struct HeldResource(#[allow(dead_code)] ID3D12Resource);
+struct HeldResource {
+    #[allow(dead_code)]
+    resource: ID3D12Resource,
+    #[allow(dead_code)]
+    direct_lease: Option<std::sync::Arc<crate::directslab::DirectLease>>,
+}
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
 
@@ -4035,6 +4040,58 @@ impl Sent {
             }
         }
     }
+
+    /// Overwrites a single 32-bit root constant dword at `index` of `param`, keeping
+    /// dedup state consistent with the command list without disturbing `Sent::constants`.
+    ///
+    /// # Safety
+    /// An open list with the root signature of `param` set; `index` is within `param`'s dwords.
+    #[cold]
+    #[inline(never)]
+    unsafe fn patch_constant_dword(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        param: u32,
+        index: u32,
+        value: u32,
+    ) {
+        use crate::tablefill::{N, add};
+        let emit = if let Some(fast) = self.fast_mut() {
+            fast.patch_constant_dword(compute, param, Arg::Constants as u8, index, value)
+        } else {
+            let had = self.at(compute, param);
+            let idx = index as usize;
+            if had.kind == Arg::Constants as u8 && idx < had.words.len() {
+                if had.words[idx] == value {
+                    #[cfg(test)]
+                    note_legacy_elision(|counts| counts.constants += 1);
+                    false
+                } else {
+                    had.words[idx] = value;
+                    true
+                }
+            } else {
+                had.kind = 0;
+                true
+            }
+        };
+        if !emit {
+            add(N::RootConstantsSame, 1);
+            return;
+        }
+        add(N::RootConstants, 1);
+        let l = &list.list;
+        // SAFETY: the caller's; `value` is a live u32 for `index`.
+        unsafe {
+            let ptr = (&raw const value).cast();
+            if compute {
+                l.SetComputeRoot32BitConstants(param, 1, ptr, index);
+            } else {
+                l.SetGraphicsRoot32BitConstants(param, 1, ptr, index);
+            }
+        }
+    }
 }
 
 #[cold]
@@ -5281,7 +5338,25 @@ impl State {
     /// could not be given a view.
     #[inline(never)]
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_with_dispatch_scope(list, p, compute, false)
+        let ok = self.bind_with_dispatch_scope(list, p, compute, false);
+        self.post_bind_composite_cb4(list, p, compute, ok)
+    }
+
+    #[inline(never)]
+    fn post_bind_composite_cb4(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        ok: bool,
+    ) -> bool {
+        if !ok || compute {
+            return ok;
+        }
+        if p.stages.last().is_some_and(|s| s.layer_constants.is_some()) {
+            self.apply_composite_cb4_override(list, p);
+        }
+        true
     }
 
     fn bind_with_dispatch_scope(&mut self, list: &HostList, p: &HostPipeline, compute: bool, resource_free: bool) -> bool {
@@ -9150,6 +9225,278 @@ impl State {
         Some(view)
     }
 
+    /// Post-bind override for `PS_Composite*_97148495` draws when Vignette (Dark Edges) is off:
+    /// runs after `bind_stages` (from `State::bind`) so `bind_stages`, `stage_lists`, and all of
+    /// their pre-inlined helpers keep 0 CFG diff vs the PGO profile baseline.
+    ///
+    /// Reuses the final per-table word lists left in `self.scratch.{starts,words}` by the pixel
+    /// stage (always `p.stages.last()`, never fast-bound because `layer_constants.is_some()`),
+    /// replaces only Table B + 0x540 (entry 42) with the neutralized CB4 slot, uploads all of the
+    /// stage's tables contiguously into scratch, and atomically updates `t252` / `flat_tables` /
+    /// `promo_cbvs` / `user_data` table offsets only after every allocation succeeds.
+    #[cold]
+    #[inline(never)]
+    fn apply_composite_cb4_override(&mut self, list: &HostList, p: &HostPipeline) {
+        use crate::pipeline::host::UserDataStep;
+
+        let Some(stage) = p.stages.last() else {
+            return;
+        };
+        if stage.layer_constants.is_none() || !crate::tonemap::composite_vignette_off(&stage.shader.hash) {
+            return;
+        }
+        let plan = &stage.plan;
+        if !plan.lists {
+            return;
+        }
+        let Some(table_plan) = plan.tables.iter().find(|tp| tp.slot == COMPOSITE_CB4_TABLE_SLOT) else {
+            return;
+        };
+        if !table_plan.named.get(COMPOSITE_CB4_ENTRY_IDX as usize).is_some_and(Option::is_some) {
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(COMPOSITE_CB4_TABLE_SLOT)) else {
+            return;
+        };
+        let heap = match self.heaps[0] {
+            0 => return,
+            h => crate::descriptor::heap(h as This),
+        };
+        let Some(host) = heap.host() else {
+            return;
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let Some(handle) = table.checked_add(u64::from(COMPOSITE_CB4_ENTRY_IDX) * 32) else {
+            return;
+        };
+        if heap.index(handle).is_none() {
+            return;
+        }
+        if !self.scratch.starts.iter().any(|pl| pl.slot == COMPOSITE_CB4_TABLE_SLOT) {
+            return;
+        }
+        // Reject `own_table_cache` hits before allocating: a cached `Source::Table` points at a
+        // derived own copy (which may contain `view_entry` rewrites absent from `built.words`).
+        for pl in &self.scratch.starts {
+            if let Source::Table(at) = pl.source {
+                let built = self.built_ref(false, at);
+                if (pl.chunk, pl.offset) != (built.chunk, built.offset) {
+                    return;
+                }
+            }
+        }
+
+        let promo_min_alloc = stage
+            .promo_cbvs
+            .iter()
+            .filter(|(cbv, _)| cbv.table_slot == COMPOSITE_CB4_TABLE_SLOT && u32::from(cbv.entry_idx) == COMPOSITE_CB4_ENTRY_IDX)
+            .map(|(cbv, _)| u64::from(cbv.max_bytes).next_multiple_of(PROMO_ALIGN))
+            .max()
+            .unwrap_or(0);
+
+        let Some((patched_word, patched_gpu)) = self.patched_composite_cb4_slot(
+            list,
+            host,
+            heap_key,
+            handle,
+            promo_min_alloc,
+        ) else {
+            return;
+        };
+        if promo_min_alloc > 0 && (patched_gpu == 0 || !patched_gpu.is_multiple_of(PROMO_ALIGN)) {
+            return;
+        }
+
+        let has_flat = !plan.flat_tables.is_empty();
+        let need_t252 = plan.needs_t252;
+        let strip_shifts = !plan.packed_shifts;
+        let title_null = host.title_null();
+
+        let mut own_words: Vec<u32> = Vec::new();
+        let mut own_placed: Vec<(u8, usize, usize)> = Vec::with_capacity(self.scratch.starts.len());
+        for pl in &self.scratch.starts {
+            let src: &[u32] = match pl.source {
+                Source::Table(at) => &self.built_ref(false, at).words,
+                Source::Own(start) => match self.scratch.words.get(start..start + pl.len) {
+                    Some(slice) => slice,
+                    None => return,
+                },
+            };
+            let patch = (pl.slot == COMPOSITE_CB4_TABLE_SLOT).then_some((COMPOSITE_CB4_ENTRY_IDX as usize, patched_word));
+            let (start, len) = append_composite_override_table(
+                &mut own_words,
+                src,
+                pl.len,
+                has_flat,
+                strip_shifts,
+                title_null,
+                patch,
+            );
+            own_placed.push((pl.slot, start, len));
+        }
+        if own_words.is_empty() {
+            return;
+        }
+
+        let own_tail = if has_flat { own_words.len() as u64 * 4 + FLAT_CBV_BYTES } else { 0 };
+        let Some((chunk, offset, gpu, room)) = self.put_tail(list, heap_key, host, &own_words, own_tail, need_t252) else {
+            return;
+        };
+        let list_view = if need_t252 {
+            let Some(&view_slot) = self.list_views.get(&(heap_key, chunk)) else {
+                return;
+            };
+            Some(host.gpu_handle(view_slot))
+        } else {
+            None
+        };
+
+        let mut flat_binds: Vec<(u32, u64)> = Vec::with_capacity(stage.flat_tables.len());
+        if !stage.flat_tables.is_empty() {
+            for &(slot, param) in &stage.flat_tables {
+                let Some(&(_, start, len)) = own_placed.iter().find(|p| p.0 == slot) else {
+                    continue;
+                };
+                let delta = start as u64 * 4;
+                let tbl_gpu = gpu + delta;
+                let tbl_room = room.saturating_sub(delta);
+                let bound_gpu = if tbl_gpu != 0 && tbl_gpu.is_multiple_of(PROMO_ALIGN) && tbl_room >= FLAT_CBV_BYTES {
+                    tbl_gpu
+                } else {
+                    let Some((_, _, iso_gpu, _)) =
+                        self.put_tail(list, heap_key, host, &own_words[start..start + len], FLAT_CBV_BYTES, false)
+                    else {
+                        return;
+                    };
+                    if iso_gpu == 0 || !iso_gpu.is_multiple_of(PROMO_ALIGN) {
+                        return;
+                    }
+                    iso_gpu
+                };
+                flat_binds.push((param, bound_gpu));
+            }
+        }
+
+        // All allocations succeeded: commit root updates atomically.
+        if let Some(handle) = list_view {
+            for &(slot, param) in &stage.root_srvs {
+                if slot == larp_shader::emit::SLOT_TABLES {
+                    // SAFETY: an open list; `handle` is in the bound view heap and `list` holds `chunk`.
+                    unsafe { self.sent.set(list, false, param, Arg::Table, handle.ptr) };
+                }
+            }
+        }
+        for (param, tbl_gpu) in flat_binds {
+            // SAFETY: an open list; `tbl_gpu` is 256B aligned with >= 64 KiB scratch backing.
+            unsafe { self.sent.set(list, false, param, Arg::Cbv, tbl_gpu) };
+        }
+        let mut promo_patched = false;
+        for &(cbv, param) in &stage.promo_cbvs {
+            if cbv.table_slot == COMPOSITE_CB4_TABLE_SLOT && u32::from(cbv.entry_idx) == COMPOSITE_CB4_ENTRY_IDX {
+                // SAFETY: an open list; `patched_gpu` is 256B aligned with >= `promo_min_alloc` scratch backing.
+                unsafe { self.sent.set(list, false, param, Arg::Cbv, patched_gpu) };
+                if stage.promo_window {
+                    let idx = usize::from(cbv.reg >> 1);
+                    let shift = 12 * u32::from(cbv.reg & 1);
+                    self.promo_deltas_wide[idx] &= !(0xFFF << shift);
+                } else {
+                    let shift = 4 * u32::from(cbv.reg);
+                    self.promo_deltas &= !(0xF << shift);
+                }
+                promo_patched = true;
+            }
+        }
+        if let Some((param, dwords)) = stage.user_data {
+            for &step in &plan.user_data_steps {
+                match step {
+                    UserDataStep::Table { index, slot } if index < dwords => {
+                        if let Some(&(_, start, _)) = own_placed.iter().find(|p| p.0 == slot) {
+                            let new_offset = ((offset + start as u64 * 4) * 8) as u32;
+                            // SAFETY: an open list; `index < dwords` covers `param`.
+                            unsafe { self.sent.patch_constant_dword(list, false, param, index, new_offset) };
+                        }
+                    }
+                    UserDataStep::PromoDeltas { index } if promo_patched && index < dwords => {
+                        // SAFETY: an open list; `index < dwords` covers `param`.
+                        unsafe { self.sent.patch_constant_dword(list, false, param, index, self.promo_deltas) };
+                    }
+                    UserDataStep::PromoDeltasWide { index, dword } if promo_patched && index < dwords => {
+                        let v = self.promo_deltas_wide.get(dword as usize).copied().unwrap_or(0);
+                        // SAFETY: an open list; `index < dwords` covers `param`.
+                        unsafe { self.sent.patch_constant_dword(list, false, param, index, v) };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Builds a per-draw patched copy of the PostFX CB4 constant buffer (Table B + 0x540)
+    /// for `PS_Composite*_97148495` draws when Vignette (Dark Edges) is off, overwriting only
+    /// `CB4(592..804)` (`0x250..0x324`) with mathematically exact identity constants while
+    /// copying `[0..592)` and `[804..size)` live at submission via disjoint `defer_fill` ranges.
+    #[cold]
+    #[inline(never)]
+    fn patched_composite_cb4_slot(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        handle: u64,
+        min_alloc: u64,
+    ) -> Option<(u32, u64)> {
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+            return None;
+        };
+        let len = usize::try_from(size).ok()?;
+        if address == 0 || len < COMPOSITE_CB4_PATCH_END {
+            return None;
+        }
+        let end = (address as usize).checked_add(len)?;
+        if crate::regions::touches_owned(address as usize, len)
+            || crate::regions::touches_taken(address as usize, len)
+            || (crate::host::late() && crate::host::flights_write(address as usize, end))
+        {
+            once!(
+                address,
+                size,
+                "composite vignette CB4 is GPU-owned or in-flight written; skipping CB4 edge-gradient strip"
+            );
+            return None;
+        }
+        let alloc = u64::from(size).max(min_alloc).next_multiple_of(256);
+        let (buffer, offset, gpu, to) = list.scratch_view(alloc)?;
+        let pad = (alloc as usize).saturating_sub(len);
+        if pad > 0 {
+            // SAFETY: `to` points to `alloc` writable bytes owned by `list` scratch.
+            unsafe { std::ptr::write_bytes(to.add(len), 0, pad) };
+        }
+        // Disjoint prefix `[0..592)` filled at submission (never overlaps `[592..804)`).
+        list.defer_fill(to, address as *const u8, COMPOSITE_CB4_PATCH_START, crate::host::StepFrom::FillRoot);
+        // SAFETY: `alloc >= len >= COMPOSITE_CB4_PATCH_END`; neither `defer_fill` writes `[592..804)`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                COMPOSITE_CB4_PATCH_BYTES.as_ptr(),
+                to.add(COMPOSITE_CB4_PATCH_START),
+                COMPOSITE_CB4_PATCH_LEN,
+            );
+        }
+        if len > COMPOSITE_CB4_PATCH_END {
+            // Disjoint suffix `[804..len)` filled at submission.
+            // SAFETY: `COMPOSITE_CB4_PATCH_END < len <= alloc`; `address + COMPOSITE_CB4_PATCH_END`
+            // is within the validated `[address, end)` guest range.
+            list.defer_fill(
+                unsafe { to.add(COMPOSITE_CB4_PATCH_END) },
+                (address + COMPOSITE_CB4_PATCH_END as u64) as *const u8,
+                len - COMPOSITE_CB4_PATCH_END,
+                crate::host::StepFrom::FillRoot,
+            );
+        }
+        let index = self.single(heap_key, host)?;
+        host.raw_at(index, &buffer, offset, alloc);
+        Some((index, gpu))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stand_idle(
         &mut self,
@@ -10611,8 +10958,8 @@ impl State {
                     Some(index) => index,
                     None => {
                         let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
+                        if let Some((resource, direct_lease)) = host.make_held(index, &view) {
+                            self.held.push(HeldResource { resource, direct_lease });
                         }
                         index
                     }
@@ -10677,8 +11024,8 @@ impl State {
             (view, None)
         };
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
+        if let Some((resource, direct_lease)) = host.make_held(index, &view) {
+            self.held.push(HeldResource { resource, direct_lease });
         }
         readable(list, kind, &view, None, writes);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
@@ -10705,8 +11052,8 @@ impl State {
         writes: Option<bool>,
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource(resource));
+        if let Some((resource, direct_lease)) = host.make_held(index, twin) {
+            self.held.push(HeldResource { resource, direct_lease });
         }
         readable(list, kind, view, None, writes);
         crate::halves::add(crate::halves::N::Twins, 1);
@@ -10818,7 +11165,7 @@ impl State {
             let slot = state.single(heap_key, host)?;
             let State { const_raw_srv, held, .. } = state;
             let cache = const_raw_srv.get_or_insert_with(Box::default);
-            cache.held.hold(key.2, || held.push(HeldResource(buffer.clone())));
+            cache.held.hold(key.2, || held.push(HeldResource { resource: buffer.clone(), direct_lease: None }));
             host.raw_at_fast(slot, buffer, offset, len, false);
             Some(slot)
         })
@@ -12363,6 +12710,108 @@ fn unknown_buffer_writes(
     } else {
         stores_by_address || replaced || (stores && plan.tables.iter().any(|table| !table.indexed.is_empty()))
     }
+}
+
+/// Root descriptor table slot for Table B (`cb1, space3`) in all 12 `PS_Composite*_97148495` shaders.
+const COMPOSITE_CB4_TABLE_SLOT: u8 = 1;
+/// Descriptor table entry index for Table B + 0x540 (the PostFX CB4 constant view).
+const COMPOSITE_CB4_ENTRY_IDX: u32 = 0x540 / 32;
+/// Byte offset in PostFX CB4 where the radial falloff (`_1336`, `0x250..0x290`) and
+/// vertical/horizontal screen-edge gradient (`0x290..0x324`) parameters begin.
+const COMPOSITE_CB4_PATCH_START: usize = 592;
+/// Exclusive byte end in PostFX CB4 (through `CB1(800)` gradient min floor at `0x320..0x324`).
+const COMPOSITE_CB4_PATCH_END: usize = 804;
+const COMPOSITE_CB4_PATCH_LEN: usize = COMPOSITE_CB4_PATCH_END - COMPOSITE_CB4_PATCH_START;
+
+/// Mathematically proven identity constants for `CB4(592..804)` in all 12 `PS_Composite*_97148495`
+/// shaders when Vignette (Dark Edges) is off:
+/// - `CB4(608).w` (`0x26c`) = `0.0` skips both uses of the radial falloff `_1336` (L397 and L666).
+/// - `CB4(656..800)` + `CB1(800)` evaluates vertical (`_970/_971/_964`) and horizontal
+///   (`_1144/_1143/_1142`) screen-edge gradients to exact `(1.0, 1.0, 1.0)` for all UVs and finite
+///   auto-exposure texels, with zero NaNs/Infs/divisions.
+const COMPOSITE_CB4_PATCH_FLOATS: [f32; COMPOSITE_CB4_PATCH_LEN / 4] = [
+    // 592 (0x250) CB4(592): radial falloff center/scale (skipped when 608.w == 0)
+    0.0, 0.0, 0.0, 0.0,
+    // 608 (0x260) CB4(608): .xyz = tint RGB identity (1.0), .w (0x26c) = 0.0 disables _1336
+    1.0, 1.0, 1.0, 0.0,
+    // 624 (0x270) CB4(624): radial falloff rotation matrix (skipped when 608.w == 0)
+    0.0, 0.0, 0.0, 0.0,
+    // 640 (0x280) CB4(640): radial falloff radius/slope (skipped when 608.w == 0)
+    0.0, 0.0, 0.0, 0.0,
+    // 656 (0x290) CB4(656): vertical gradient top RGB = (1, 1, 1), top UV offset = 0
+    1.0, 1.0, 1.0, 0.0,
+    // 672 (0x2a0) CB4(672): vertical gradient mid RGB = (1, 1, 1), bottom UV start = 0
+    1.0, 1.0, 1.0, 0.0,
+    // 688 (0x2b0) CB4(688): vertical gradient bottom RGB = (1, 1, 1), bottom UV offset = 0
+    1.0, 1.0, 1.0, 0.0,
+    // 704 (0x2c0) CB4(704): vertical UV & texel (2,0).xy scales = 0
+    0.0, 0.0, 0.0, 0.0,
+    // 720 (0x2d0) CB4(720): .x = vertical bottom texel (2,0).z scale = 0, .yzw = horiz left RGB = (1, 1, 1)
+    0.0, 1.0, 1.0, 1.0,
+    // 736 (0x2e0) CB4(736): .x = horiz left UV offset = 0, .yzw = horiz mid RGB = (1, 1, 1)
+    0.0, 1.0, 1.0, 1.0,
+    // 752 (0x2f0) CB4(752): .x = horiz right UV start = 0, .yzw = horiz right RGB = (1, 1, 1)
+    0.0, 1.0, 1.0, 1.0,
+    // 768 (0x300) CB4(768): horiz UV offsets/scales & left texel (3,0).x scale = 0
+    0.0, 0.0, 0.0, 0.0,
+    // 784 (0x310) CB4(784): horiz mid/right texel scales & vert/horiz mid-blend = 0
+    0.0, 0.0, 0.0, 0.0,
+    // 800 (0x320) CB1(800): gradient min clamp floor = 0.0
+    0.0,
+];
+
+const fn build_composite_cb4_patch_bytes() -> [u8; COMPOSITE_CB4_PATCH_LEN] {
+    let mut out = [0u8; COMPOSITE_CB4_PATCH_LEN];
+    let mut i = 0;
+    while i < COMPOSITE_CB4_PATCH_FLOATS.len() {
+        let b = COMPOSITE_CB4_PATCH_FLOATS[i].to_le_bytes();
+        out[i * 4] = b[0];
+        out[i * 4 + 1] = b[1];
+        out[i * 4 + 2] = b[2];
+        out[i * 4 + 3] = b[3];
+        i += 1;
+    }
+    out
+}
+
+const COMPOSITE_CB4_PATCH_BYTES: [u8; COMPOSITE_CB4_PATCH_LEN] = build_composite_cb4_patch_bytes();
+
+#[cold]
+fn append_composite_override_table(
+    own_words: &mut Vec<u32>,
+    src: &[u32],
+    placed_len: usize,
+    has_flat: bool,
+    strip_shifts: bool,
+    title_null: u32,
+    patch: Option<(usize, u32)>,
+) -> (usize, usize) {
+    if has_flat {
+        let rem = own_words.len() % 64;
+        if rem != 0 {
+            own_words.resize(own_words.len() + (64 - rem), title_null);
+        }
+    }
+    let start = own_words.len();
+    let copy_len = src.len().min(placed_len);
+    own_words.extend_from_slice(&src[..copy_len]);
+    let target_len = if has_flat { placed_len.next_multiple_of(4) } else { placed_len };
+    if own_words.len() < start + target_len {
+        own_words.resize(start + target_len, title_null);
+    }
+    if let Some((entry_idx, word)) = patch
+        && let Some(w) = own_words.get_mut(start + entry_idx)
+    {
+        *w = word;
+    }
+    if strip_shifts {
+        for w in &mut own_words[start..] {
+            if *w & larp_shader::emit::BYTES_IN_HEAP == 0 {
+                *w &= PACKED_SLOT_MASK;
+            }
+        }
+    }
+    (start, own_words.len() - start)
 }
 
 #[derive(Clone, Copy)]
@@ -15159,5 +15608,218 @@ mod nvapi_views_tests {
             // SAFETY: live device handle.
             unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
         }
+    }
+
+    #[test]
+    fn composite_cb4_patch_neutralizes_screen_gradients_and_radial_falloff_exactly() {
+        let mut cb = [0u8; 1024];
+        // Fill unrelated CB4 regions with non-trivial sentinel values to prove they are untouched.
+        for (i, chunk) in cb.chunks_exact_mut(4).enumerate() {
+            chunk.copy_from_slice(&(0.1234f32 + i as f32).to_le_bytes());
+        }
+        cb[COMPOSITE_CB4_PATCH_START..COMPOSITE_CB4_PATCH_END]
+            .copy_from_slice(&COMPOSITE_CB4_PATCH_BYTES);
+
+        let cb1 = |off: usize| -> f32 {
+            f32::from_le_bytes(cb[off..off + 4].try_into().unwrap())
+        };
+        let cb4 = |off: usize| -> [f32; 4] {
+            [cb1(off), cb1(off + 4), cb1(off + 8), cb1(off + 12)]
+        };
+        let saturate = |x: f32| -> f32 { x.clamp(0.0, 1.0) };
+        let mul_legacy = |a: f32, b: f32| -> f32 {
+            if a == 0.0 || b == 0.0 { 0.0 } else { a * b }
+        };
+        let max_gcn = |a: f32, b: f32| -> f32 {
+            let au = a.to_bits();
+            let bu = b.to_bits();
+            if ((au | bu) & 0x7FFF_FFFF) == 0 {
+                f32::from_bits(au & bu)
+            } else {
+                a.max(b)
+            }
+        };
+        let max_zero = |x: f32| -> f32 { if x > 0.0 { x } else { 0.0 } };
+
+        // Verify exact byte offsets & untouched neighbor bytes.
+        assert_eq!(COMPOSITE_CB4_PATCH_START, 592);
+        assert_eq!(COMPOSITE_CB4_PATCH_END, 804);
+        assert_eq!(COMPOSITE_CB4_PATCH_BYTES.len(), 212);
+        assert_eq!(cb1(588), 0.1234f32 + (588 / 4) as f32);
+        assert_eq!(cb1(804), 0.1234f32 + (804 / 4) as f32);
+
+        let r620 = cb4(784);
+        let r665 = cb4(656);
+        let r685 = cb4(672);
+        let r705 = cb4(688);
+        let r725 = cb4(704);
+        let r769 = cb1(800);
+        let r838 = cb4(720);
+        let r858 = cb4(736);
+        let r878 = cb4(752);
+        let r898 = cb4(768);
+        let r2181 = cb4(608);
+
+        // Sweep full screen UV grid [0.0..=1.0]^2 plus varied auto-exposure texels and scene RGB.
+        let texel_samples: &[[f32; 3]] = &[
+            [0.0, 0.0, 0.0],
+            [0.25, 0.5, 1.0],
+            [4.5, 12.0, 100.0],
+            [-0.5, -2.0, 0.001],
+        ];
+        let scene_samples: &[[f32; 3]] = &[
+            [0.0, 0.0, 0.0],
+            [0.18, 0.42, 0.87],
+            [1.0, 1.0, 1.0],
+            [12.5, 0.0001, 4.25],
+        ];
+        for iy in 0..=16 {
+            let uv_y = iy as f32 / 16.0;
+            for ix in 0..=16 {
+                let uv_x = ix as f32 / 16.0;
+                for &t2 in texel_samples {
+                    for &t3 in texel_samples {
+                        // --- Vertical screen gradient (L220-305) ---
+                        let _737 = saturate(uv_y - r685[3]);
+                        let _744 = saturate(saturate(mul_legacy(r725[0], _737)) - r705[3]);
+                        let _789 = saturate(r665[3] + saturate(mul_legacy(r725[1], uv_y)));
+                        let _804 = max_gcn(r769, r725[2].mul_add(t2[0], r665[0]));
+                        let _811 = max_gcn(r769, r725[2].mul_add(t2[0], r665[1]));
+                        let _818 = max_gcn(r769, r725[2].mul_add(t2[0], r665[2]));
+                        let _909 = max_gcn(r769, r725[3].mul_add(t2[1], r685[1]));
+                        let _916 = max_gcn(r769, r725[3].mul_add(t2[1], r685[0]));
+                        let _923 = max_gcn(r769, r725[3].mul_add(t2[1], r685[2]));
+                        let _936 = max_gcn(r769, r838[0].mul_add(t2[2], r705[0]));
+                        let _943 = max_gcn(r769, r838[0].mul_add(t2[2], r705[1]));
+                        let _950 = max_gcn(r769, r838[0].mul_add(t2[2], r705[2]));
+                        let _954 = r620[2].mul_add((_936 + _804).mul_add(0.5, -_916), _916);
+                        let _955 = r620[2].mul_add((_943 + _811).mul_add(0.5, -_909), _909);
+                        let _956 = r620[2].mul_add((_950 + _818).mul_add(0.5, -_923), _923);
+                        let _957 = (_954 - _804).mul_add(_789, _804);
+                        let _958 = (_955 - _811).mul_add(_789, _811);
+                        let _959 = (_956 - _818).mul_add(_789, _818);
+                        let _964 = ((_950 - _956).mul_add(_744, _956) - _959).mul_add(uv_y, _959);
+                        let _970 = ((_936 - _954).mul_add(_744, _954) - _957).mul_add(uv_y, _957);
+                        let _971 = ((_943 - _955).mul_add(_744, _955) - _958).mul_add(uv_y, _958);
+                        assert!(_970.is_finite() && _971.is_finite() && _964.is_finite());
+                        assert_eq!((_970, _971, _964), (1.0, 1.0, 1.0), "vert grad at ({uv_x},{uv_y})");
+
+                        // --- Horizontal screen gradient (L298-377) ---
+                        let _963 = saturate(uv_x - r878[0]);
+                        let _972 = saturate(saturate(mul_legacy(r898[1], _963)) - r898[0]);
+                        let _983 = saturate(r858[0] + saturate(mul_legacy(r898[2], uv_x)));
+                        let _1050 = max_gcn(r769, r620[1].mul_add(t3[2], r878[1]));
+                        let _1008 = max_gcn(r769, r898[3].mul_add(t3[0], r838[1]));
+                        let _1083 = max_gcn(r769, r620[1].mul_add(t3[2], r878[2]));
+                        let _1101 = max_gcn(r769, r620[1].mul_add(t3[2], r878[3]));
+                        let _1046 = max_gcn(r769, r898[3].mul_add(t3[0], r838[2]));
+                        let _1058 = max_gcn(r769, r898[3].mul_add(t3[0], r838[3]));
+                        let _1065 = max_gcn(r769, r620[0].mul_add(t3[1], r858[1]));
+                        let _1072 = max_gcn(r769, r620[0].mul_add(t3[1], r858[2]));
+                        let _1079 = max_gcn(r769, r620[0].mul_add(t3[1], r858[3]));
+                        let _1117 = ((_1050 + _1008).mul_add(0.5, -_1065)).mul_add(r620[3], _1065);
+                        let _1123 = r620[3].mul_add((_1101 + _1058).mul_add(0.5, -_1079), _1079);
+                        let _1126 = ((_1083 + _1046).mul_add(0.5, -_1072)).mul_add(r620[3], _1072);
+                        let _1132 = (_1117 - _1008).mul_add(_983, _1008);
+                        let _1136 = (_1123 - _1058).mul_add(_983, _1058);
+                        let _1138 = (_1126 - _1046).mul_add(_983, _1046);
+                        let _1142 = ((_1101 - _1123).mul_add(_972, _1123) - _1136).mul_add(uv_x, _1136);
+                        let _1143 = ((_1083 - _1126).mul_add(_972, _1126) - _1138).mul_add(uv_x, _1138);
+                        let _1144 = ((_1050 - _1117).mul_add(_972, _1117) - _1132).mul_add(uv_x, _1132);
+                        assert!(_1144.is_finite() && _1143.is_finite() && _1142.is_finite());
+                        assert_eq!((_1144, _1143, _1142), (1.0, 1.0, 1.0), "horiz grad at ({uv_x},{uv_y})");
+
+                        // --- Scene RGB multiply (L378-389) ---
+                        for &rgb in scene_samples {
+                            let out_r = mul_legacy(mul_legacy(_970, rgb[0]), _1144);
+                            let out_g = mul_legacy(mul_legacy(_971, rgb[1]), _1143);
+                            let out_b = mul_legacy(mul_legacy(_964, rgb[2]), _1142);
+                            assert_eq!([out_r, out_g, out_b], rgb);
+                        }
+
+                        // --- Radial falloff _1336 (L394-440 & L666-685) ---
+                        let _2185 = r2181[3];
+                        assert_eq!(_2185.to_bits(), 0u32);
+                        let mut _1336 = 0u32;
+                        if _2185.to_bits() != 0 {
+                            let r1228 = cb4(592);
+                            let r1248 = cb4(624);
+                            let r1262 = cb4(640);
+                            let dx = uv_x - r1228[0];
+                            let dy = uv_y - r1228[1];
+                            let _1272 = r1248[3].mul_add(dy, mul_legacy(r1248[2], dx));
+                            let _1273 = r1248[1].mul_add(dy, mul_legacy(r1248[0], dx));
+                            let _1277 = mul_legacy(r1228[3], _1272);
+                            let _1281 = mul_legacy(r1228[2], _1273);
+                            let _1283 = _1281.mul_add(_1281, _1277.mul_add(_1277, -r1262[0]));
+                            let _1293 = max_zero(mul_legacy(r1262[3], _1283));
+                            let _1330 = if 1.0 > _1293 {
+                                1.0 - (-10.0 * _1293).exp2()
+                            } else {
+                                0.99805 + if _1293 - 1.0 > 0.0 { (10.0 * (_1293 - 2.0)).exp2() } else { 0.0 }
+                            };
+                            _1336 = mul_legacy(_2185, _1330).to_bits();
+                        }
+                        assert_eq!(_1336, 0u32);
+                        assert_eq!(f32::from_bits(_1336), 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composite_cb4_override_table_packs_alignment_patches_slot42_and_strips_shifts() {
+        let title_null = 0x0000_00FFu32;
+        let heap_word = larp_shader::emit::BYTES_IN_HEAP | 0x1234_5678;
+        let table_a = vec![pack_shift_into_word(11, 4), heap_word, pack_shift_into_word(19, 8)];
+        let mut table_b = vec![pack_shift_into_word(7, 12); 45];
+        table_b[COMPOSITE_CB4_ENTRY_IDX as usize] = larp_shader::emit::CONSTANTS_IN_HEAP | 0x42;
+        let patched_slot = 0x0000_7777u32;
+
+        // Flat-table mode: 64-word alignment between tables, 4-word multiple lengths, shift stripping on.
+        let mut own = Vec::new();
+        let (sa, la) = append_composite_override_table(&mut own, &table_a, table_a.len(), true, true, title_null, None);
+        let (sb, lb) = append_composite_override_table(
+            &mut own,
+            &table_b,
+            table_b.len(),
+            true,
+            true,
+            title_null,
+            Some((COMPOSITE_CB4_ENTRY_IDX as usize, patched_slot)),
+        );
+        assert_eq!((sa, la), (0, 4));
+        assert_eq!(sb, 64);
+        assert_eq!(lb, 48);
+        // Table A: shifts stripped, BYTES_IN_HEAP preserved, padded to 4 words with title_null.
+        assert_eq!(own[0], 11);
+        assert_eq!(own[1], heap_word);
+        assert_eq!(own[2], 19);
+        assert_eq!(own[3], title_null);
+        assert!(own[4..64].iter().all(|&w| w == title_null));
+        // Table B: entry 42 replaced with patched_slot, neighbors shift-stripped, padded to 48 words.
+        assert_eq!(own[sb + COMPOSITE_CB4_ENTRY_IDX as usize], patched_slot);
+        assert_eq!(own[sb + COMPOSITE_CB4_ENTRY_IDX as usize - 1], 7);
+        assert_eq!(own[sb + COMPOSITE_CB4_ENTRY_IDX as usize + 1], 7);
+        assert!(own[sb + 45..sb + 48].iter().all(|&w| w == title_null));
+
+        // Non-flat, packed-shifts preserved mode.
+        let mut own_packed = Vec::new();
+        let (sa2, la2) = append_composite_override_table(&mut own_packed, &table_a, table_a.len(), false, false, title_null, None);
+        let (sb2, lb2) = append_composite_override_table(
+            &mut own_packed,
+            &table_b,
+            table_b.len(),
+            false,
+            false,
+            title_null,
+            Some((COMPOSITE_CB4_ENTRY_IDX as usize, patched_slot)),
+        );
+        assert_eq!((sa2, la2), (0, 3));
+        assert_eq!((sb2, lb2), (3, 45));
+        assert_eq!(own_packed[0], pack_shift_into_word(11, 4));
+        assert_eq!(own_packed[sb2 + COMPOSITE_CB4_ENTRY_IDX as usize], patched_slot);
+        assert_eq!(own_packed[sb2 + 1], pack_shift_into_word(7, 12));
     }
 }

@@ -347,6 +347,7 @@ mod tests {
             include_save,
             version: "v0.6.0",
             canaries: &["PersonalName", "OfficeHost"],
+            hardware: None,
         }
     }
 
@@ -399,7 +400,7 @@ mod tests {
             if entry.name().starts_with("save/") {
                 assert!(files.insert(entry.name().to_owned(), bytes).is_none());
             } else if matches!(entry.name(), "logs/play.log" | "logs/system.log") {
-                assert_eq!(bytes, b"fg_boot base=60\n");
+                assert_eq!(bytes, b"fg_boot base=60 path=<USER_PATH>\n<REDACTED>\n");
             }
         }
         if root.join("logs").exists() {

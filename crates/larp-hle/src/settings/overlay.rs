@@ -153,6 +153,7 @@ fn link(id: SettingId) -> Link {
         },
         SettingId::DsTriggers => Link::Kept { key: "ds_triggers", var: Some("LARP_DS_TRIGGERS"), values: &["0", "1"], takes: Takes::Now },
         SettingId::DsHaptics => Link::Kept { key: "ds_haptics", var: Some("LARP_DS_HAPTICS"), values: &["0", "1"], takes: Takes::Now },
+        SettingId::AimVignette => Link::Kept { key: "aim_vignette", var: Some("LARP_AIM_VIGNETTE"), values: &["0", "1"], takes: Takes::Start },
     }
 }
 
@@ -296,7 +297,12 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
                         return Ok(Takes::Start);
                     }
                 }
-                SettingId::PerfHud => larp_gpu::overlay::ingame::set_hud_mode(v),
+                SettingId::PerfHud => {
+                    larp_gpu::overlay::ingame::set_hud_mode(v);
+                    if larp_gpu::overlay::ingame::classic() || !larp_gpu::overlay::ingame::usable() {
+                        larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(u32::from(v)));
+                    }
+                }
                 SettingId::Vsync => larp_gpu::set_vsync(v == value::ON),
                 SettingId::DlssPreset => larp_gpu::dlss::set_sr_preset(kept),
                 SettingId::ControlPreset => {
@@ -540,7 +546,7 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
         "fg_backend" if kept.eq_ignore_ascii_case("auto") => "",
         "fg_backend" if kept.eq_ignore_ascii_case("sl") => "streamline",
         "ds_triggers" | "ds_haptics" if kept.eq_ignore_ascii_case("auto") => "1",
-        "vsync" | "rt_gi_ultra" | "vignette" | "heatwave" | "ds_touchpad_map" | "ds_triggers" | "ds_haptics" => {
+        "vsync" | "rt_gi_ultra" | "vignette" | "aim_vignette" | "heatwave" | "ds_touchpad_map" | "ds_triggers" | "ds_haptics" => {
             match super::lmb_config::parse_tolerant_bool(kept) {
                 Some(true) => "1",
                 Some(false) => "0",
@@ -573,6 +579,7 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
             "1" => "stick_clicks",
             _ => kept,
         },
+        "overlay_hud" => super::lmb_config::hud_mode(kept).unwrap_or(kept),
         "sharpen_mode" => super::lmb_config::sharpen_mode_choice(kept).unwrap_or(kept),
         "display_mode" if kept.eq_ignore_ascii_case("exclusive") => "fullscreen",
         DLSS_PRESET => super::lmb_config::dlss_preset_choice(kept).unwrap_or(kept),

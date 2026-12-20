@@ -1783,6 +1783,7 @@ impl AppState {
                 let include_save = std::mem::take(&mut self.include_save);
                 let version = self.version.clone();
                 let libraries = self.libraries.clone();
+                let hw = self.hw.clone();
                 self.start("Creating report", move |_| {
                     let canaries = report::runtime_canaries(&root, &libraries);
                     Ok(Job::Report(report::build(report::ReportPlan {
@@ -1790,6 +1791,7 @@ impl AppState {
                         include_save,
                         version: &version,
                         canaries: &canaries.iter().map(String::as_str).collect::<Vec<_>>(),
+                        hardware: Some(&hw),
                     })?))
                 })?;
             }

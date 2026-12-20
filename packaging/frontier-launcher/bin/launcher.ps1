@@ -2092,7 +2092,6 @@ Add-Heading 'Picture'
 Add-Choice 'lumasharpen' 'Luma sharpening' @(@('Off', 'off'), @('Light (0.4)', '0.4'), @('Medium (0.65)', '0.65'), @('Strong (1.0)', '1.0')) 'off' '' | Out-Null
 Add-Choice 'vibrance' 'Vibrance' @(@('Off', 'off'), @('Mild (0.15)', '0.15'), @('Medium (0.3)', '0.3'), @('Strong (0.5)', '0.5'), @('Muted (-0.2)', '-0.2')) 'off' '' | Out-Null
 Add-Heading 'Effects'
-Add-Choice 'aim_vignette' 'Aim and speed vignette' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' '' | Out-Null
 Add-Choice 'lens_flare' 'Lens flare' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' '' | Out-Null
 Add-Choice 'letterbox' 'Cutscene black bars' @(@('Off on ultrawide (21:9, 32:9)', 'auto'), @('On (the game''s)', 'on'), @('Off', 'off')) 'auto' '' | Out-Null
 Add-Choice 'dark_edges' 'Screen gradient' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' '' | Out-Null
@@ -2102,6 +2101,7 @@ $script:y = $script:deadY
 Add-Heading 'Effects'
 Add-Choice 'depth_of_field' 'Depth of field' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off disables depth of field passes (LARP_DOF=0) at launch without changing LARP_SKIP_PIPELINES.' | Out-Null
 Add-Choice 'vignette' 'Screen vignette' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off removes the screen vignette in SDR and HDR.' | Out-Null
+Add-Choice 'aim_vignette' 'Aim & speed vignette' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off disables the darker edge vignette when aiming or moving fast (LARP_AIM_VIGNETTE=0).' | Out-Null
 Add-Choice 'launcher_heatwave' 'Heat haze' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off skips the heat haze passes. Its shaders are added to LARP_SKIP_PIPELINES after env.ini, hashes already there are kept, and an empty LARP_SKIP_PIPELINES line in env.ini leaves the list empty.' | Out-Null
 Add-Heading 'Ray tracing'
 Add-Choice 'rt_experimental' 'Experimental ray tracing' @(@('Off (recommended default)', 'off'), @('On (Q2+ / full-res Q3)', 'on'), @('Auto (>8 GB NVIDIA = On, <=8 GB = Off)', 'default')) 'off' 'Opt-in Experimental RT (Q2+ 32 SSR/32 probes + full-res Q3 GI). Off by default; enable only if you want experimental Q2+/Q3 RT upgrades.' | Out-Null

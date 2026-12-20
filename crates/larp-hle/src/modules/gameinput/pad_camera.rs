@@ -26,9 +26,9 @@ impl Bind {
 
     fn from_text(text: &str) -> Self {
         match text.trim().to_ascii_lowercase().as_str() {
-            "off" | "0" | "false" | "no" | "none" => Self::Off,
+            "stick_clicks" | "1" => Self::StickClicks,
             "steam_grip" | "2" => Self::SteamGrip,
-            _ => Self::StickClicks,
+            _ => Self::Off,
         }
     }
 }
@@ -72,6 +72,12 @@ fn held(bind: Bind, pad: PadState, grips: u8) -> bool {
     }
 }
 
+/// `PadPressure` uses `L3 + R3` while either trigger is fully held (`>= 1.0`).
+/// Keep `Bind::StickClicks` from colliding with that chord.
+fn trigger_blocks(bind: Bind, pad: PadState) -> bool {
+    bind == Bind::StickClicks && (pad.left_trigger >= 1.0 || pad.right_trigger >= 1.0)
+}
+
 /// VIEW and MENU are never changed. The independent bind fires once per press.
 pub(super) fn poll(
     bind: Bind,
@@ -91,8 +97,10 @@ pub(super) fn poll(
     let mut edges = super::lock(&EDGES);
     let mut toggled = false;
     for slot in 0..PADS {
-        let down = pads[slot].is_some_and(|pad| held(bind, pad, grips[slot]));
-        toggled |= edges[slot].step(connections[slot], down, in_play);
+        let (down, blocked_by_trigger) = pads[slot].map_or((false, false), |pad| {
+            (held(bind, pad, grips[slot]), trigger_blocks(bind, pad))
+        });
+        toggled |= edges[slot].step(connections[slot], down, in_play && !blocked_by_trigger);
     }
     toggled
 }
@@ -136,10 +144,61 @@ mod tests {
         set_binding(9);
         assert!(binding() == Bind::Off);
         assert!(Bind::from_text(" Steam_Grip ") == Bind::SteamGrip);
-        assert!(Bind::from_text("") == Bind::StickClicks);
+        assert!(Bind::from_text("2") == Bind::SteamGrip);
+        assert!(Bind::from_text("") == Bind::Off);
         assert!(Bind::from_text("stick_clicks") == Bind::StickClicks);
-        for off in ["off", " OFF ", "0"] {
+        assert!(Bind::from_text("1") == Bind::StickClicks);
+        for off in ["off", " OFF ", "0", "unknown"] {
             assert!(Bind::from_text(off) == Bind::Off, "{off}");
         }
+    }
+
+    #[test]
+    fn stick_clicks_does_not_fire_while_trigger_is_fully_held() {
+        let mut edge = Edge::default();
+        let id = Some(PadConnection::XInput);
+        let step = |edge: &mut Edge, bind: Bind, pad: PadState, grips: u8| {
+            edge.step(id, held(bind, pad, grips), !trigger_blocks(bind, pad))
+        };
+        assert!(!step(&mut edge, Bind::StickClicks, PadState::default(), 0));
+
+        // Left trigger fully held (PadPressure chord): must not fire, even if trigger releases first.
+        let lt_chord = PadState {
+            buttons: LEFT_STICK | RIGHT_STICK,
+            left_trigger: 1.0,
+            ..PadState::default()
+        };
+        assert!(!step(&mut edge, Bind::StickClicks, lt_chord, 0));
+        let sticks_only = PadState {
+            buttons: LEFT_STICK | RIGHT_STICK,
+            ..PadState::default()
+        };
+        assert!(!step(&mut edge, Bind::StickClicks, sticks_only, 0));
+        assert!(!step(&mut edge, Bind::StickClicks, PadState::default(), 0));
+
+        // Right trigger fully held: must not fire either.
+        let rt_chord = PadState {
+            buttons: LEFT_STICK | RIGHT_STICK,
+            right_trigger: 1.0,
+            ..PadState::default()
+        };
+        assert!(!step(&mut edge, Bind::StickClicks, rt_chord, 0));
+        assert!(!step(&mut edge, Bind::StickClicks, PadState::default(), 0));
+
+        // Partial trigger (< 1.0) or clean stick click fires once.
+        let partial_lt = PadState {
+            buttons: LEFT_STICK | RIGHT_STICK,
+            left_trigger: 0.5,
+            ..PadState::default()
+        };
+        assert!(step(&mut edge, Bind::StickClicks, partial_lt, 0));
+        assert!(!step(&mut edge, Bind::StickClicks, PadState::default(), 0));
+
+        // SteamGrip is unaffected by triggers.
+        let grip_with_lt = PadState {
+            left_trigger: 1.0,
+            ..PadState::default()
+        };
+        assert!(step(&mut edge, Bind::SteamGrip, grip_with_lt, 1));
     }
 }

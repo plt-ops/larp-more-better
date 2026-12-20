@@ -116,6 +116,7 @@ mod runtime_truth;
 pub mod bug_bundle;
 pub mod hdrshot;
 mod monitor;
+pub use monitor::selected_size as selected_monitor_size;
 pub mod tonemap;
 pub(crate) mod hudless;
 mod host;

@@ -86,6 +86,12 @@ pub(crate) trait Sources {
 }
 
 /// State machine owned by the background trimmer (or driven directly in tests).
+/// Minimum ticks between empty-heap release sweeps when a `Critical`/`Over`
+/// trim pass freed zero bytes (`16 * 250 ms = 4 s`), preventing 4 Hz
+/// `DestroyHeap`/`CreateHeap` micro-stutters while keeping immediate release
+/// on real evictions or tier escalations.
+pub(crate) const EMPTY_HEAP_RELEASE_COOLDOWN_TICKS: u64 = 16;
+
 pub(crate) struct State {
     tier: Tier,
     ticks: u64,
@@ -93,6 +99,7 @@ pub(crate) struct State {
     second: [u64; 2],
     window: VecDeque<[u64; 2]>,
     quiet_s: u64,
+    last_empty_heap_release_tick: Option<u64>,
 }
 
 impl Default for State {
@@ -110,6 +117,7 @@ impl State {
             second: [0; 2],
             window: VecDeque::new(),
             quiet_s: 0,
+            last_empty_heap_release_tick: None,
         }
     }
 
@@ -226,8 +234,12 @@ pub(crate) fn step(
             crate::host::retire_release_many(gone.retired);
         }
     }
-    if freed_bytes > 0 || tier >= Tier::Critical {
+    let cooldown_elapsed = state.last_empty_heap_release_tick.is_none_or(|last| {
+        state.ticks.saturating_sub(last) >= EMPTY_HEAP_RELEASE_COOLDOWN_TICKS
+    });
+    if freed_bytes > 0 || (tier >= Tier::Critical && (tier > was || cooldown_elapsed)) {
         sources.release_empty_heaps(tier, freed_bytes);
+        state.last_empty_heap_release_tick = Some(state.ticks);
     }
     out.order = chosen;
     out

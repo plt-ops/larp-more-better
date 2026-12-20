@@ -1055,7 +1055,7 @@ $runtimeDefaults = [ordered]@{
     LARP_NATIVE_FENCE_WAIT = '0'
     LARP_FILL_AT_CLOSE = '0'
     LARP_PSO_IDLE_HYDRATE = '1'
-    LARP_LIGHTING_SPLIT_4WAY = '1'
+    LARP_LIGHTING_SPLIT_4WAY = $null
     LARP_INFLATE_CACHE_MB = $null
     LARP_SHED_DXIL = $null
     LARP_TEX_UPLOAD_BOUND_MB = $null
@@ -1098,7 +1098,7 @@ Get-ChildItem env:LARP_* | Where-Object {
         'LARP_ASYNC_PRELUDE_SPLIT', 'LARP_DSTORAGE_ZLIB_CAP_MB', 'LARP_KEEP_MIN_FREE_MB',
         'LARP_RT_NVAPI_NATIVE', 'LARP_RT_NVAPI_ELIDE_COPIES', 'LARP_RR_RT_BLEND', 'LARP_SYSDEP_WAIT_MODE',
         'LARP_SPLIT_CARD', 'LARP_COPY_SLAB', 'LARP_COPY_SLAB_REUSE', 'LARP_COPY_SLAB_BINS',
-        'LARP_COPY_SLAB_BUDGET', 'LARP_BIND_SPARE_TRIM', 'LARP_NATIVE_SETTINGS'
+        'LARP_COPY_SLAB_BUDGET', 'LARP_BIND_SPARE_TRIM', 'LARP_NATIVE_SETTINGS', 'LARP_AIM_VIGNETTE'
     )
 } | ForEach-Object { Remove-Item "env:$($_.Name)" }
 foreach ($k in $keptForDiag.Keys) { Set-Item -LiteralPath "env:$k" -Value $keptForDiag[$k]; Write-Host "diagnostics: $k = $($keptForDiag[$k]) (from the shell)" }
@@ -1260,6 +1260,9 @@ if ($opt['depth_of_field'] -eq 'off') {
 if ($opt['vignette'] -eq 'off') {
     $env:LARP_VIGNETTE = '0'
     if (-not $env:LARP_HDR_VIGNETTE) { $env:LARP_HDR_VIGNETTE = '0' }
+}
+if ($opt['aim_vignette'] -eq 'off') {
+    if (-not $env:LARP_AIM_VIGNETTE) { $env:LARP_AIM_VIGNETTE = '0' }
 }
 $env:LARP_WEATHER_FIX = $(if ($opt['weather_fix'] -eq 'off') { '0' } else { '1' })
 $env:LARP_HAIR_TILE_SHADOWS = $(if ($opt['hair_tile_shadows'] -eq 'off') { '0' } else { '1' })

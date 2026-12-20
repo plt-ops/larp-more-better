@@ -57,6 +57,7 @@ fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
     assert_eq!(change(&mut s, SettingId::RtQuality, 1), Ok(Takes::Start));
     assert_eq!(change(&mut s, SettingId::BootHint, value::OFF), Ok(Takes::Now));
     assert_eq!(change(&mut s, SettingId::PerfHud, value::HUD_EXPANDED), Ok(Takes::Now));
+    assert_eq!(larp_gpu::overlay::perf::size(), larp_gpu::overlay::perf::Size::Medium);
 
     let ini = kept(&path, "settings.ini");
     assert!(ini.lines().any(|l| l.trim() == "frame_rate = 60"), "{ini}");
@@ -71,7 +72,10 @@ fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
     assert_eq!(next.get(SettingId::RtQuality), 1);
     assert_eq!(next.get(SettingId::BootHint), value::OFF);
     assert_eq!(next.get(SettingId::PerfHud), value::HUD_EXPANDED);
+    change(&mut s, SettingId::PerfHud, value::HUD_COMPACT).unwrap();
+    assert_eq!(larp_gpu::overlay::perf::size(), larp_gpu::overlay::perf::Size::Small);
     change(&mut s, SettingId::PerfHud, value::HUD_OFF).unwrap();
+    assert_eq!(larp_gpu::overlay::perf::size(), larp_gpu::overlay::perf::Size::Off);
     assert!(kept(&s.path, "menu_style.ini").contains("overlay_hud = off"));
     assert_eq!(boot_from(&fresh(s.path.clone())).known(SettingId::PerfHud), Some(value::HUD_OFF));
 }
@@ -175,8 +179,20 @@ fn values_the_sheet_cannot_show_stay_custom_and_layer_defaults_show_at_boot() {
 fn unset_hud_starts_compact_unless_a_counter_size_was_selected() {
     use super::inherited_hud;
     assert_eq!(inherited_hud(None), value::HUD_COMPACT);
-    for (s, mode) in [("0", value::HUD_OFF), ("off", value::HUD_OFF), ("mini", value::HUD_COMPACT), ("1", value::HUD_EXPANDED)] {
-        assert_eq!(inherited_hud(Some(s)), mode);
+    for (s, mode) in [
+        ("0", value::HUD_OFF),
+        ("off", value::HUD_OFF),
+        ("mini", value::HUD_COMPACT),
+        ("small", value::HUD_COMPACT),
+        ("compact", value::HUD_COMPACT),
+        ("1", value::HUD_EXPANDED),
+        ("medium", value::HUD_EXPANDED),
+        ("expanded", value::HUD_EXPANDED),
+        ("detail", value::HUD_EXPANDED),
+        ("detailed", value::HUD_EXPANDED),
+        ("full", value::HUD_EXPANDED),
+    ] {
+        assert_eq!(inherited_hud(Some(s)), mode, "{s:?}");
     }
 }
 
@@ -1425,4 +1441,18 @@ pad_chord = false
         }
     }
     assert!(std::fs::read_to_string(ini).unwrap().contains("frame_generation = off"));
+}
+
+#[test]
+fn aim_vignette_waits_for_restart_in_overlay() {
+    let dir = scratch("aim-vignette");
+    let mut s = fresh(dir.join("settings.ini"));
+    assert_eq!(super::shown(&s, SettingId::AimVignette), Some(value::ON));
+    assert_eq!(super::timing(&s, SettingId::AimVignette), Takes::Start);
+    assert_eq!(change(&mut s, SettingId::AimVignette, value::OFF), Ok(Takes::Start));
+    assert_eq!(super::shown(&s, SettingId::AimVignette), Some(value::OFF));
+    assert_eq!(super::shown(&s, SettingId::Vignette), Some(value::ON));
+    assert_eq!(change(&mut s, SettingId::AimVignette, value::ON), Ok(Takes::Start));
+    assert_eq!(super::shown(&s, SettingId::AimVignette), Some(value::ON));
+    let _ = std::fs::remove_dir_all(&dir);
 }

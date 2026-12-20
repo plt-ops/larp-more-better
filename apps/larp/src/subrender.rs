@@ -1590,14 +1590,23 @@ fn boost_capped(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0" | "false" | "off" | "no"))
 }
 
+/// Pure opt-in parser for `LARP_LIGHTING_SPLIT` and `LARP_P11_SPLIT`.
+///
+/// Defaults OFF (opt-in via `1`/`true`/`on`/`yes`): splitting `phase=1`
+/// (`0x15b4ab0`) lets Part C (`0x14280c0`) race Part A/A2 (`0x35d89f0`) on
+/// `0x148d422a0`/`0x148d422b0` under `ThreeWaySync::None` and leaves Part A2/B/C
+/// worker `gctx`s without Part A1's `[0x148d421b0]` CBV, causing intermittent
+/// sand illumination flicker.
+fn parse_split_opt_in(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
+        None => false,
+    }
+}
+
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -1642,10 +1651,7 @@ fn rt_phase_boost_enabled() -> bool {
 /// (signaled at entry before `0x58..0x6c` runs), causing sky black-spec/block
 /// corruption with DLSS RR + upscaling on RTX 50-series GPUs.
 fn parse_p11_split(raw: Option<&str>) -> bool {
-    match raw.map(str::trim) {
-        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
-        None => false,
-    }
+    parse_split_opt_in(raw)
 }
 
 fn p11_split_enabled() -> bool {
@@ -3831,12 +3837,14 @@ mod tests {
     }
 
     #[test]
-    fn p11_split_defaults_off_and_accepts_explicit_opt_in() {
+    fn lighting_split_and_p11_split_default_off_and_accept_explicit_opt_in() {
         for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("auto")] {
-            assert!(!parse_p11_split(off), "{off:?}");
+            assert!(!parse_split_opt_in(off), "lighting {off:?}");
+            assert!(!parse_p11_split(off), "p11 {off:?}");
         }
         for on in ["1", " 1 ", "true", "TRUE", "on", "yes"] {
-            assert!(parse_p11_split(Some(on)), "{on}");
+            assert!(parse_split_opt_in(Some(on)), "lighting {on}");
+            assert!(parse_p11_split(Some(on)), "p11 {on}");
         }
     }
 

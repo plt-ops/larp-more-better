@@ -1325,6 +1325,8 @@ pub struct Hooks {
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
     pub letterbox: Option<Letterbox>,
+    /// The aim and high-speed spotmeter vignette blocks (`apps/larp` `hooks::aim_vignette`).
+    pub aim_vignette: Option<AimVignette>,
     pub weather: Option<Weather>,
     pub job_pool: Option<JobPool>,
     pub record_pools: Option<RecordPools>,
@@ -2133,6 +2135,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         // `vmovlps [rip + 0x7facd8a], xmm0` (0x1914946).
         after: (0x191_4946, &[0xc5, 0xf8, 0x13, 0x05, 0x8a, 0xcd, 0xfa, 0x07]),
     }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming block.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast block.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
+    }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2384,6 +2394,30 @@ pub struct Letterbox {
     pub before: (usize, &'static [u8]),
     pub patch: Load,
     pub after: (usize, &'static [u8]),
+}
+
+/// Darker edge vignette when aiming or moving fast (`apps/larp` `hooks::aim_vignette`,
+/// `LARP_AIM_VIGNETTE=0`, or automatically when `LARP_VIGNETTE=0` unless `LARP_AIM_VIGNETTE=1`).
+///
+/// `title+0x49_6970` applies exposure spotmeter modifiers based on camera state:
+/// `SPOTMETER_aiming` when aiming and `SPOTMETER_fast` when moving fast. When disabled,
+/// both blocks are skipped by rewriting the trailing `jne rel8` (`75 xx`) of each guard
+/// to `jmp rel8` (`EB xx`) with the same forward displacement.
+///
+/// Community spotmeter vignette patch (GPL-3.0-or-later), rebased onto this build table.
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    /// Image offsets and expected guard bytes for the aiming and high-speed blocks, each
+    /// ending in the short `jne rel8` (`75 xx`) that skips its block.
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    /// Image offsets of the two guards' trailing `jne rel8` instructions.
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
@@ -2691,5 +2725,18 @@ mod tests {
         assert_eq!(target as usize, fr.page_size);
         assert_eq!(fr.page_size, 0xA94_3910);
         assert_eq!(fr.page_count, fr.page_size + 4);
+    }
+
+    #[test]
+    fn the_aim_vignette_guards_end_in_a_short_jne() {
+        let av = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.aim_vignette.as_ref())
+            .expect("1.0.2.1 aim_vignette table");
+        assert_eq!(av.guards[0].0, 0x49_6aaf);
+        assert_eq!(av.guards[1].0, 0x49_6b47);
+        assert_eq!(av.jumps(), [0x49_6ab6, 0x49_6b51]);
+        for (_, bytes) in av.guards {
+            assert_eq!(bytes[bytes.len() - 2], 0x75, "guard must end in jne rel8");
+        }
     }
 }

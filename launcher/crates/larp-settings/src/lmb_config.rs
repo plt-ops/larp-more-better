@@ -283,7 +283,7 @@ impl Default for ControlsConfig {
             native_aim: true,
             menu_mouse: true,
             first_person: false,
-            pad_first_person: "stick_clicks".into(),
+            pad_first_person: "off".into(),
             ds_haptics: true,
             ds_haptics_gain: 0,
             ds_triggers: true,
@@ -1424,7 +1424,17 @@ impl LmbConfig {
                         _ => s,
                     };
                 }
-                "perf_overlay" => self.ui.perf_overlay = as_string(&val).to_ascii_lowercase(),
+                "perf_overlay" => {
+                    let s = as_string(&val);
+                    self.ui.perf_overlay = match s.trim().to_ascii_lowercase().as_str() {
+                        "off" | "0" => "off".into(),
+                        "compact" | "small" | "mini" => "mini".into(),
+                        "medium" | "expanded" | "detail" | "detailed" | "full" | "1" => {
+                            "medium".into()
+                        }
+                        other => other.into(),
+                    };
+                }
                 "hud_specs" => {
                     if let Some(b) = as_bool(&val) {
                         self.ui.hud_specs = b;
@@ -1435,7 +1445,16 @@ impl LmbConfig {
                         self.ui.pad_chord = b;
                     }
                 }
-                "panel_corner" => self.ui.panel_corner = as_string(&val).to_ascii_lowercase(),
+                "panel_corner" => {
+                    let s = as_string(&val);
+                    self.ui.panel_corner = match s.trim().to_ascii_lowercase().as_str() {
+                        "top-left" | "left" => "top-left".into(),
+                        "top-right" | "right" => "top-right".into(),
+                        "bottom-left" => "bottom-left".into(),
+                        "bottom-right" => "bottom-right".into(),
+                        other => other.into(),
+                    };
+                }
                 "panel_opacity" => {
                     if let Some(n) = as_u32(&val) {
                         self.ui.panel_opacity = n;
@@ -2105,13 +2124,13 @@ my_list = [\"a\", \"b\"]\n";
         let cfg = LmbConfig::default();
         assert!(cfg.controls.ds_touchpad_map);
         assert!(!cfg.controls.first_person);
-        assert_eq!(cfg.controls.pad_first_person, "stick_clicks");
+        assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(cfg.ui.pad_chord);
         let text = cfg.serialize();
         for line in [
             "ds_touchpad_map = true",
             "first_person = false",
-            "pad_first_person = \"stick_clicks\"",
+            "pad_first_person = \"off\"",
             "pad_chord = true",
         ] {
             assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
@@ -2157,7 +2176,7 @@ my_list = [\"a\", \"b\"]\n";
         assert_eq!(default.display.hdr_brightness_override(), None);
         assert!(!default.serialize().contains("hdr_brightness"));
         assert_eq!(default.graphics.sharpen_mode, "nis");
-        assert_eq!(default.controls.pad_first_person, "stick_clicks");
+        assert_eq!(default.controls.pad_first_person, "off");
 
         for (input, expected) in [
             ("0.1", 0.25),
@@ -2166,12 +2185,12 @@ my_list = [\"a\", \"b\"]\n";
             ("9", 4.0),
         ] {
             let cfg = LmbConfig::parse(&format!(
-                "[display]\nhdr_brightness = {input}\n[graphics]\nsharpen_mode = 'CAS'\n[controls]\npad_first_person = 'off'"
+                "[display]\nhdr_brightness = {input}\n[graphics]\nsharpen_mode = 'CAS'\n[controls]\npad_first_person = 'stick_clicks'"
             ))?;
             assert_eq!(cfg.display.hdr_brightness, expected);
             assert_eq!(cfg.display.hdr_brightness_override(), Some(expected));
             assert_eq!(cfg.graphics.sharpen_mode, "cas");
-            assert_eq!(cfg.controls.pad_first_person, "off");
+            assert_eq!(cfg.controls.pad_first_person, "stick_clicks");
             assert_eq!(LmbConfig::parse(&cfg.serialize())?, cfg);
         }
 
@@ -2279,5 +2298,39 @@ future_ui_flag = \"keep\"\n";
         assert!(!with_bias.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
         assert!(with_bias.contains("# LARP_DLSS_RR_PRESET = \"d\""));
         assert_eq!(LmbConfig::parse(&with_bias).unwrap(), cfg);
+    }
+
+    #[test]
+    fn perf_overlay_aliases_and_panel_corner_normalize_on_parse() {
+        for (raw, expected) in [
+            ("off", "off"),
+            ("0", "off"),
+            (" OFF ", "off"),
+            ("mini", "mini"),
+            ("small", "mini"),
+            ("compact", "mini"),
+            (" Compact ", "mini"),
+            ("medium", "medium"),
+            ("expanded", "medium"),
+            ("detail", "medium"),
+            ("detailed", "medium"),
+            ("full", "medium"),
+            ("1", "medium"),
+            (" DETAILED ", "medium"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[ui]\nperf_overlay = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.ui.perf_overlay, expected, "{raw:?}");
+        }
+        for (raw, expected) in [
+            ("top-left", "top-left"),
+            ("left", "top-left"),
+            ("TOP-RIGHT", "top-right"),
+            ("right", "top-right"),
+            ("bottom-left", "bottom-left"),
+            ("bottom-right", "bottom-right"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[ui]\npanel_corner = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.ui.panel_corner, expected, "{raw:?}");
+        }
     }
 }

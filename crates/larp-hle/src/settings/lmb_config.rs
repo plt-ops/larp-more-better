@@ -1329,6 +1329,7 @@ const MENU_BOOL_KEYS: &[(&str, &str, &str, bool)] = &[
     ("display", "vsync", "vsync", false),
     ("graphics", "heatwave", "heatwave", true),
     ("graphics", "vignette", "vignette", true),
+    ("graphics", "aim_vignette", "aim_vignette", true),
     ("graphics", "rt_gi_ultra", "rt_gi_ultra", false),
     ("controls", "ds_touchpad_map", "ds_touchpad_map", true),
     ("controls", "ds_haptics", "ds_haptics", true),
@@ -1350,11 +1351,11 @@ pub(super) fn sharpen_mode_choice(raw: &str) -> Option<&'static str> {
     })
 }
 
-fn hud_mode(raw: &str) -> Option<&'static str> {
+pub(super) fn hud_mode(raw: &str) -> Option<&'static str> {
     Some(match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "0" => "off",
         "compact" | "mini" | "small" => "compact",
-        "expanded" | "medium" | "1" => "expanded",
+        "expanded" | "medium" | "detail" | "detailed" | "full" | "1" => "expanded",
         _ => return None,
     })
 }
@@ -1614,7 +1615,7 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
     }
     match key {
         "preset" => set_control_entry(doc, key, to),
-        "pad_first_person" => doc.set("controls", key, LmbValue::Str(to.unwrap_or("stick_clicks").to_owned())),
+        "pad_first_person" => doc.set("controls", key, LmbValue::Str(to.unwrap_or("off").to_owned())),
         "console" => match to {
             Some(v) => doc.set("meta", "console", LmbValue::Str(v.to_owned())),
             None => doc.set("meta", "console", LmbValue::Str("series-x".to_owned())),
@@ -2251,15 +2252,35 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
     }
 
+    let fg_explicit = doc
+        .get_str("graphics", "frame_generation")
+        .map(|s| s.trim().to_ascii_lowercase());
+    let xess_mult = match fg_explicit.as_deref() {
+        Some("off" | "0") => Some("0"),
+        Some("2x" | "2") => Some("2"),
+        Some("3x" | "3") => Some("3"),
+        Some("4x" | "4") => Some("4"),
+        Some(other) if other.trim_end_matches('x').parse::<u32>().is_ok_and(|n| n > 4) => Some("4"),
+        Some(_) => Some("2"),
+        None => None,
+    };
     let xess_fg = doc
         .get_str("graphics", "xess_fg")
         .unwrap_or_else(|| "auto".to_owned())
         .trim()
         .to_ascii_lowercase();
     match xess_fg.as_str() {
-        "on" | "1" | "true" if !frame_warp_on => push("LARP_XESS_FG", "1".to_owned()),
+        "2" | "2x" | "3" | "3x" | "4" | "4x" if !frame_warp_on => {
+            let mult = if xess_mult == Some("0") { "0" } else { xess_fg.trim_end_matches('x') };
+            push("LARP_XESS_FG", mult.to_owned());
+        }
+        "on" | "1" | "true" if !frame_warp_on => {
+            push("LARP_XESS_FG", xess_mult.unwrap_or("2").to_owned());
+        }
         "off" | "0" | "false" => push("LARP_XESS_FG", "0".to_owned()),
-        "auto" if frame_generator == "xess" && !frame_warp_on => push("LARP_XESS_FG", "1".to_owned()),
+        "auto" if frame_generator == "xess" && !frame_warp_on => {
+            push("LARP_XESS_FG", xess_mult.unwrap_or("2").to_owned());
+        }
         _ => {}
     }
 
@@ -2277,6 +2298,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         if !vig {
             push("LARP_HDR_VIGNETTE", "0".to_owned());
         }
+    }
+    if let Some(avig) = doc.get_bool("graphics", "aim_vignette") {
+        push("LARP_AIM_VIGNETTE", if avig { "1" } else { "0" }.to_owned());
     }
     if doc.get_bool("graphics", "heatwave") == Some(false) {
         plan.heatwave_off = true;
@@ -2666,7 +2690,7 @@ mod tests {
         assert_eq!(doc.get_f64("display", "hdr_brightness"), Some(1.0));
         assert_eq!(doc.get_str("graphics", "sharpen_mode").as_deref(), Some("nis"));
         assert_eq!(doc.get_str("display", "window_mode").as_deref(), Some("borderless"));
-        assert_eq!(doc.get_str("controls", "pad_first_person").as_deref(), Some("stick_clicks"));
+        assert_eq!(doc.get_str("controls", "pad_first_person").as_deref(), Some("off"));
         assert_eq!(doc.get_bool("controls", "ds_haptics"), Some(true));
         for (raw, expected) in [(0.5, Some("0.50")), (4.0, Some("4.00")), (0.2, None), (f64::NAN, None)] {
             assert_eq!(hdr_brightness_choice(raw).as_deref(), expected);
@@ -3472,5 +3496,105 @@ vignette = true
         assert_eq!(on_disk.get_i64("display", "hdr_peak_nits"), Some(1400));
         assert_eq!(on_disk.get_bool("graphics", "vignette"), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aim_vignette_round_trips_and_leaves_var_unset_when_absent_so_vignette_off_disables_it() {
+        let mut doc = LmbDocument::new();
+        set_menu_value(&mut doc, "vignette", Some("1"));
+        set_menu_value(&mut doc, "aim_vignette", Some("0"));
+        let reparsed = LmbDocument::parse(&doc.serialize());
+        assert_eq!(reparsed.get_bool("graphics", "vignette"), Some(true));
+        assert_eq!(reparsed.get_bool("graphics", "aim_vignette"), Some(false));
+        let menu = read_menu_values(&reparsed);
+        assert_eq!(menu.get("vignette").map(String::as_str), Some("1"));
+        assert_eq!(menu.get("aim_vignette").map(String::as_str), Some("0"));
+        let plan = build_startup_plan(&reparsed, false);
+        assert!(plan.menu_vars.contains(&("LARP_VIGNETTE", "1".to_owned())));
+        assert!(plan.menu_vars.contains(&("LARP_AIM_VIGNETTE", "0".to_owned())));
+
+        // When only `[graphics] vignette = false` is written (launcher default when turning
+        // Dark Edges off), `LARP_AIM_VIGNETTE` is omitted so `LARP_VIGNETTE=0` also disables
+        // AimVignette unless the user explicitly overrides `LARP_AIM_VIGNETTE=1`.
+        let only_vig_off = LmbDocument::parse("[graphics]\nvignette = false\n");
+        let plan_off = build_startup_plan(&only_vig_off, false);
+        assert!(plan_off.menu_vars.contains(&("LARP_VIGNETTE", "0".to_owned())));
+        assert!(!plan_off.menu_vars.iter().any(|(k, _)| *k == "LARP_AIM_VIGNETTE"));
+
+        // Explicit `[graphics] aim_vignette = true` emits `LARP_AIM_VIGNETTE=1`.
+        set_menu_value(&mut doc, "vignette", Some("0"));
+        set_menu_value(&mut doc, "aim_vignette", None);
+        let toggled = LmbDocument::parse(&doc.serialize());
+        assert_eq!(toggled.get_bool("graphics", "vignette"), Some(false));
+        assert_eq!(toggled.get_bool("graphics", "aim_vignette"), Some(true));
+        let plan_explicit = build_startup_plan(&toggled, false);
+        assert!(plan_explicit.menu_vars.contains(&("LARP_VIGNETTE", "0".to_owned())));
+        assert!(plan_explicit.menu_vars.contains(&("LARP_AIM_VIGNETTE", "1".to_owned())));
+    }
+
+    #[test]
+    fn perf_overlay_aliases_map_detailed_detail_full_and_compact_consistently() {
+        for raw in ["expanded", "medium", "detail", "detailed", "full", "1", " Detailed "] {
+            assert_eq!(hud_mode(raw), Some("expanded"), "{raw:?}");
+            let doc = LmbDocument::parse(&format!("[ui]\nperf_overlay = \"{raw}\"\n"));
+            let menu = read_menu_values(&doc);
+            assert_eq!(menu.get("overlay_hud").map(String::as_str), Some("expanded"), "{raw:?}");
+            assert_eq!(menu.get("perf_overlay").map(String::as_str), Some("1"), "{raw:?}");
+        }
+        for raw in ["compact", "mini", "small"] {
+            assert_eq!(hud_mode(raw), Some("compact"), "{raw:?}");
+        }
+        for raw in ["off", "0"] {
+            assert_eq!(hud_mode(raw), Some("off"), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn xess_fg_emits_multiplier_two_to_four_and_respects_frame_generation_off() {
+        let xess_var = |toml: &str| {
+            let doc = LmbDocument::parse(toml);
+            let plan = build_startup_plan(&doc, false);
+            plan.menu_vars
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == "LARP_XESS_FG")
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            xess_var("[graphics]\nframe_generator = \"xess\"\nframe_generation = \"2x\"\n"),
+            Some("2".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nframe_generator = \"xess\"\nframe_generation = \"3x\"\n"),
+            Some("3".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nframe_generator = \"xess\"\nframe_generation = \"4x\"\n"),
+            Some("4".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nframe_generator = \"xess\"\nframe_generation = \"off\"\n"),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nframe_generator = \"xess\"\n"),
+            Some("2".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nxess_fg = \"on\"\nframe_generation = \"3x\"\n"),
+            Some("3".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nxess_fg = \"on\"\n"),
+            Some("2".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nxess_fg = \"on\"\nframe_generation = \"off\"\n"),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            xess_var("[graphics]\nxess_fg = \"off\"\nframe_generation = \"4x\"\n"),
+            Some("0".to_owned())
+        );
     }
 }

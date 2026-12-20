@@ -1089,3 +1089,45 @@ fn achievement_wakeup_stays_dormant_in_bench_mode() {
 
     super::BENCH.store(was_bench, Relaxed);
 }
+
+#[test]
+fn perf_size_aliases_and_gib_and_fg_gpu_sample_packing_are_accurate() {
+    if run_in_child("perf_size_aliases_and_gib_and_fg_gpu_sample_packing_are_accurate") {
+        return;
+    }
+    use crate::overlay::perf::Size;
+
+    for s in ["", "0", "off", " OFF "] {
+        assert_eq!(Size::from_setting(s), Size::Off, "{s:?}");
+    }
+    for s in ["mini", "small", "compact", " Compact "] {
+        assert_eq!(Size::from_setting(s), Size::Small, "{s:?}");
+    }
+    for s in ["medium", "expanded", "detail", "detailed", "full", "1", " DETAILED "] {
+        assert_eq!(Size::from_setting(s), Size::Medium, "{s:?}");
+    }
+
+    // 32 GiB binary == 34_359_738_368 bytes (not 34.36 decimal GB).
+    let gib32 = 32u64 << 30;
+    assert!((super::bytes_to_gib(gib32) - 32.0).abs() < 1e-5);
+    let rtx5090_budget = 33_400_000_000u64;
+    let gib = super::bytes_to_gib(rtx5090_budget);
+    assert!(gib > 31.0 && gib < 31.2, "expected ~31.1 GiB, got {gib}");
+
+    // Under 4x FG, dt_ms=16.0 ms gives output frame_ms=4.0 ms and base_ms=16.0 ms for gpu_ms = base_ms * busy.
+    let packed = super::pack_present_sample(4.0, 16.0);
+    let (ms, base_ms) = super::unpack_present_sample(packed);
+    assert_eq!(ms, 4.0);
+    assert_eq!(base_ms, 16.0);
+    let busy = 0.75f32;
+    assert!((base_ms * busy - 12.0).abs() < 1e-5);
+
+    // Sample ring stores both output and base interval when shown_frames > 1.
+    let prev_head = super::PRESENT.head.load(std::sync::atomic::Ordering::Relaxed);
+    super::PRESENT.last.store(1_000_000_000, std::sync::atomic::Ordering::Relaxed);
+    super::sample_present(1_016_000_000, 4);
+    let raw = super::PRESENT.ring[(prev_head % super::SAMPLES as u64) as usize].load(std::sync::atomic::Ordering::Relaxed);
+    let (ring_ms, ring_base_ms) = super::unpack_present_sample(raw);
+    assert!((ring_ms - 4.0).abs() < 1e-4, "got {ring_ms}");
+    assert!((ring_base_ms - 16.0).abs() < 1e-4, "got {ring_base_ms}");
+}

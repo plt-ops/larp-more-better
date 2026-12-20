@@ -6,7 +6,7 @@ use super::rules::{
     self, Candidate, EASE_S, GAP, KEPT_FLOOR_MS, Kind, Load, PROTECT_FRAMES, PROTECT_MS,
     STRETCH_MOST, TICK_MS, Tier, WINDOW_S,
 };
-use super::{Gone, Sources, State, made_again_at, parse_trim_enabled, step};
+use super::{EMPTY_HEAP_RELEASE_COOLDOWN_TICKS, Gone, Sources, State, made_again_at, parse_trim_enabled, step};
 use crate::cardmem::commit::{self, is_oom_hresult, parse_give_back_enabled, retry_once_with};
 
 const MIB: u64 = 1 << 20;
@@ -526,6 +526,64 @@ fn env_kill_switches_parse_default_on_and_off_words() {
         assert!(parse_trim_enabled(os), "LARP_VRAM_TRIM={on:?}");
         assert!(parse_give_back_enabled(os), "LARP_COMMIT_GIVE_BACK={on:?}");
     }
+}
+
+#[test]
+fn critical_zero_freed_empty_heap_release_is_cooldown_gated() {
+    let mut state = State::new();
+    let now = moment(5_000, 5_000);
+    let mut sources = FakeSources::with_candidates(now, Vec::new());
+
+    // Enter Tier::Critical (90% of 10 GiB) with zero evictable candidates ->
+    // releases once on tier rise, then suppresses 250 ms spam until cooldown elapses.
+    let critical = Load { used: 9 * GIB, kept: 0, budget: 10 * GIB };
+    let t1 = step(&mut state, Some(critical), &mut sources, false, 0);
+    assert!(t1.passed);
+    assert_eq!(t1.tier, Some(Tier::Critical));
+    assert_eq!(sources.release_heap_calls, 1);
+
+    for _ in 1..EMPTY_HEAP_RELEASE_COOLDOWN_TICKS {
+        let t = step(&mut state, Some(critical), &mut sources, false, 0);
+        assert!(t.passed);
+        assert_eq!(t.total_bytes(), 0);
+    }
+    assert_eq!(
+        sources.release_heap_calls, 1,
+        "zero-freed Critical ticks inside cooldown must not spam release_empty_heaps"
+    );
+
+    // One more tick hits the cooldown boundary and performs a single bounded sweep.
+    let t_boundary = step(&mut state, Some(critical), &mut sources, false, 0);
+    assert!(t_boundary.passed);
+    assert_eq!(sources.release_heap_calls, 2);
+
+    // Escalating Critical -> Over releases immediately even with freed_bytes == 0,
+    // then respects cooldown on subsequent zero-freed Over ticks.
+    let over = Load { used: 11 * GIB, kept: 0, budget: 10 * GIB };
+    let t_over = step(&mut state, Some(over), &mut sources, false, 0);
+    assert!(t_over.passed);
+    assert_eq!(t_over.tier, Some(Tier::Over));
+    assert_eq!(sources.release_heap_calls, 3);
+
+    let t_over_next = step(&mut state, Some(over), &mut sources, false, 0);
+    assert!(t_over_next.passed);
+    assert_eq!(sources.release_heap_calls, 3);
+
+    // Real eviction (freed_bytes > 0) always triggers immediate heap release regardless of cooldown.
+    let cold = Candidate {
+        kind: Kind::Texture,
+        key: [42, 0],
+        bytes: 64 * MIB,
+        used: moment(100, 100),
+        back: false,
+        held: false,
+    };
+    sources.candidates.push(cold);
+    sources.live_used.insert(cold.key, cold.used);
+    let t_evict = step(&mut state, Some(over), &mut sources, false, 0);
+    assert!(t_evict.passed);
+    assert_eq!(t_evict.total_bytes(), 64 * MIB);
+    assert_eq!(sources.release_heap_calls, 4);
 }
 
 // =========================================================================
