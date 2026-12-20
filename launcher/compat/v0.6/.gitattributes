@@ -1,2 +1,6 @@
 index.sig binary
 fixture.pub binary
+
+# Signature and indexed digests cover exact LF bytes.
+*.json text eol=lf
+index.sha256 text eol=lf
