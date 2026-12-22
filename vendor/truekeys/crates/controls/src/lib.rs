@@ -34,6 +34,17 @@ mod meter_font;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toast;
 mod ui;
+
+/// Permit the embedded host's exact replacement of the UI lock entry.
+///
+/// # Safety
+/// Before title threads start, the host must verify the supported image's
+/// original lock bytes and install an ABI-compatible replacement itself.
+/// `entry` must be the twelve bytes just installed at title+0x4b40.
+pub unsafe fn approve_ui_lock_entry(entry: [u8; 12]) {
+    ui::approve_lock_entry(entry);
+}
+
 mod peek;
 mod picker;
 mod weapons;

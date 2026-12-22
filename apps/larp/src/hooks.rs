@@ -5763,6 +5763,15 @@ pub fn spin_fixes(blake3_hex: &str, base: usize) {
 
     // SAFETY: known mapped image, before title execution. State is published above.
     let [lock_ok, mpmc_ok, heap_ok] = unsafe { install_spin_sites(base, &fixes, &FRAMEHEAP_ALLOC_ORIG) };
+    if lock_ok.is_ok() && std::env::var("LARP_INPUT_BACKEND").as_deref() == Ok("truekeys") {
+        // SAFETY: install_spin_sites just verified this supported twelve-byte
+        // entry and installed our ABI-compatible lock, before any title thread runs.
+        let entry = unsafe { ((base + fixes.critical_lock.rva) as *const [u8; 12]).read_unaligned() };
+        // SAFETY: the verified entry above is the host's own replacement.
+        unsafe { truekeys_runtime::approve_ui_lock_entry(entry); }
+        tracing::info!("TrueKeys pressure meter: registered the verified LMB UI lock replacement");
+    }
+
     match (&lock_ok, &mpmc_ok, &heap_ok) {
         (Ok(()), Ok(()), Ok(())) => tracing::info!(
             "hook: {TTAS_SPINFIX_OPT} active (0x{:x} TTAS lock, 0x{:x} MPMC pause, 0x{:x} DIV-free frameheap)",

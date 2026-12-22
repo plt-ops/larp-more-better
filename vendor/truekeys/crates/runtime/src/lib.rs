@@ -125,3 +125,13 @@ pub unsafe fn start_embedded(image_base: usize, imports: [u32; 2], directory: &[
     truekeys_start(image_base);
     truekeys_host::win::report() && glyphs::installed()
 }
+
+/// Permit a verified, ABI-compatible embedded-host replacement of the UI lock.
+///
+/// # Safety
+/// The host must have verified the original supported lock and installed these
+/// exact twelve bytes at title+0x4b40 before any title thread starts.
+#[cfg(feature = "embedded")]
+pub unsafe fn approve_ui_lock_entry(entry: [u8; 12]) {
+    unsafe { truekeys_controls::approve_ui_lock_entry(entry); }
+}

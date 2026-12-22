@@ -158,11 +158,28 @@ fn game_alloc(base: usize, size: u32) -> usize {
     unsafe { f::<unsafe extern "system" fn(u32) -> usize>(base, GAME_ALLOC)(size) }
 }
 
+// Only an embedded host that verified and installed this exact lock replacement
+// may register its bytes. Other functions retain their original checks.
+static HOST_LOCK_ENTRY: truekeys_host::lock::Lock<Option<[u8; 12]>> =
+    truekeys_host::lock::Lock::new(None);
+
+pub(crate) fn approve_lock_entry(entry: [u8; 12]) {
+    *HOST_LOCK_ENTRY.lock() = Some(entry);
+}
+
+fn prologue_matches(rva: usize, have: &[u8], stock: &[u8], approved_lock: Option<&[u8; 12]>) -> bool {
+    have.get(..stock.len()) == Some(stock)
+        || (rva == LOCK_ENTER && approved_lock.is_some_and(|entry| have == entry))
+}
+
 fn prologues_match(base: usize) -> Option<usize> {
+    let approved = *HOST_LOCK_ENTRY.lock();
     PROLOGUES.iter().position(|(rva, bytes)| {
-        // SAFETY: the supported image's code, mapped at `base`.
-        let have = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
-        have != bytes
+        let len = if *rva == LOCK_ENTER && approved.is_some() { 12 } else { bytes.len() };
+        // SAFETY: the supported image's code, mapped at `base`. The registered
+        // replacement occupies the same twelve-byte lock entry checked by its host.
+        let have = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, len) };
+        !prologue_matches(*rva, have, bytes, approved.as_ref())
     })
 }
 
@@ -473,6 +490,49 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_prologues_survive_a_registered_host_lock_but_reject_other_patches() {
+        let size = PROLOGUES.iter().map(|(rva, _)| rva + 12).max().unwrap();
+        let mut image = alloc::vec![0; size];
+        for &(rva, stock) in &PROLOGUES {
+            image[rva..rva + stock.len()].copy_from_slice(&stock);
+        }
+        let base = image.as_ptr() as usize;
+        assert_eq!(prologues_match(base), None);
+        let lock_index = PROLOGUES.iter().position(|(rva, _)| *rva == LOCK_ENTER).unwrap();
+        let entry = [0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc];
+        image[LOCK_ENTER..LOCK_ENTER + 12].copy_from_slice(&entry);
+        assert_eq!(prologues_match(base), Some(lock_index), "unregistered host hook reproduces the refusal");
+        approve_lock_entry(entry);
+        assert_eq!(prologues_match(base), None);
+        image[GAME_ALLOC] ^= 1;
+        assert_eq!(prologues_match(base), Some(0), "other function checks stay active");
+        *HOST_LOCK_ENTRY.lock() = None;
+    }
+
+    #[test]
+    fn host_lock_replacement_is_accepted_only_at_its_exact_entry() {
+        let stock = PROLOGUES.iter().find(|(rva, _)| *rva == LOCK_ENTER).unwrap().1;
+        let entry = [0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc];
+        assert!(prologue_matches(LOCK_ENTER, &stock, &stock, None));
+        assert!(!prologue_matches(LOCK_ENTER, &entry, &stock, None));
+        assert!(prologue_matches(LOCK_ENTER, &entry, &stock, Some(&entry)));
+        let mut other_destination = entry;
+        other_destination[1] ^= 1;
+        assert!(!prologue_matches(LOCK_ENTER, &other_destination, &stock, Some(&entry)));
+        let mut other_tail = entry;
+        other_tail[11] ^= 1;
+        assert!(!prologue_matches(LOCK_ENTER, &other_tail, &stock, Some(&entry)));
+        assert!(!prologue_matches(LOCK_LEAVE, &entry, &stock, Some(&entry)));
+        assert!(!prologue_matches(LOCK_ENTER, &entry[..10], &stock, Some(&entry)));
+        for &(rva, expected) in &PROLOGUES {
+            assert!(prologue_matches(rva, &expected, &expected, Some(&entry)));
+            if rva != LOCK_ENTER {
+                assert!(!prologue_matches(rva, &entry, &expected, Some(&entry)));
+            }
+        }
+    }
 
     #[test]
     fn the_movie_is_ours() {
