@@ -181,6 +181,10 @@ fn is_native_ultrawide(res: (u32, u32)) -> bool {
     )
 }
 
+fn native_5k_ui(res: (u32, u32), series_s: bool, hash: &str) -> bool {
+    res == (5120, 2160) && !series_s && hash == larp_game::KNOWN_BUILDS[0].blake3
+}
+
 fn should_auto_enable_virtual_hud(res: (u32, u32), series_s: bool, hash: &str) -> bool {
     u64::from(res.0) * 9 < u64::from(res.1) * 16 && !series_s && crate::hud_virtual::supports(hash)
 }
@@ -425,6 +429,9 @@ pub fn run(
     });
     if let Some(res) = resolved_res {
         if is_native_ultrawide(res) {
+            if native_5k_ui(res, series_s, &hash) {
+                larp_gpu::hud_layout::enable_native_5k_ui();
+            }
             if should_auto_enable_virtual_hud(res, series_s, &hash) {
                 larp_hle::modules::d3d12x::enable_auto_virtual_hud();
             }
@@ -1442,6 +1449,17 @@ fn menu_sets(key: &str, in_env: bool, bench: bool) -> bool {
 #[cfg(test)]
 mod output_tests {
     use super::{is_native_ultrawide, should_auto_enable_virtual_hud, should_enforce_pipeline};
+
+    #[test]
+    fn native_5k_ui_is_limited_to_the_supported_series_x_output() {
+        let retail = larp_game::KNOWN_BUILDS[0].blake3;
+        assert!(super::native_5k_ui((5120, 2160), false, retail));
+        assert!(!super::native_5k_ui((5120, 2160), true, retail));
+        assert!(!super::native_5k_ui((5120, 2160), false, "another build"));
+        for res in [(3840, 2160), (3440, 1440), (5120, 1440), (2560, 1600)] {
+            assert!(!super::native_5k_ui(res, false, retail));
+        }
+    }
 
     #[test]
     fn bench_skips_pipeline_env_unless_larp_enforce_pipeline_is_set() {

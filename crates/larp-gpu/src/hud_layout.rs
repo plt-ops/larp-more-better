@@ -1,7 +1,8 @@
 //! Experimental minimap placement and scale, applied before HUD composition.
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-static EDGES: AtomicBool = AtomicBool::new(false);
+static PLACEMENT: AtomicU8 = AtomicU8::new(0);
+static NATIVE_5K: AtomicBool = AtomicBool::new(false);
 static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LIVE: AtomicBool = AtomicBool::new(false);
 static AUTO_VIRTUAL: AtomicBool = AtomicBool::new(false);
@@ -31,8 +32,20 @@ pub fn active_virtual_size() -> Option<(u32, u32)> {
     (value != 0).then_some((value as u32, (value >> 32) as u32))
 }
 
-pub fn ask_placement(value: f64) {
-    EDGES.store(value == 1.0, Ordering::Relaxed);
+pub fn ask_placement(value: Option<f64>) {
+    let choice = match value {
+        None => 0,
+        Some(1.0) => 2,
+        Some(_) => 1,
+    };
+    PLACEMENT.store(choice, Ordering::Relaxed);
+}
+
+/// Select the full-width virtual UI for the supported native 5K output.
+/// The existing environment override and explicit placement remain authoritative.
+pub fn enable_native_5k_ui() {
+    NATIVE_5K.store(true, Ordering::Release);
+    enable_auto_virtual_hud();
 }
 
 pub fn ask_scale(value: f64) {
@@ -63,7 +76,7 @@ fn virtual_hud_explicit(value: Option<&str>) -> Option<bool> {
 pub(crate) fn active() -> bool {
     !virtual_hud()
         && larp_core::NATIVE_OUTPUT.get().is_some()
-        && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
+        && (selected_edges() || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
 /// Virtual dimensions used for layout. A larger virtual surface makes the
@@ -97,14 +110,25 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
 
 /// Whether the screen-edge layout was selected for this run.
 pub fn selected_edges() -> bool {
-    EDGES.load(Ordering::Relaxed)
+    placement_edges(
+        PLACEMENT.load(Ordering::Relaxed),
+        NATIVE_5K.load(Ordering::Acquire) && virtual_hud(),
+    )
+}
+
+fn placement_edges(choice: u8, native_5k: bool) -> bool {
+    match choice {
+        0 => native_5k,
+        2 => true,
+        _ => false,
+    }
 }
 
 /// Read the choices fixed for this run before title initialization.
 pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     virtual_size(
         output,
-        EDGES.load(Ordering::Relaxed),
+        selected_edges(),
         f32::from_bits(SCALE.load(Ordering::Relaxed)),
     )
 }
@@ -117,7 +141,7 @@ pub(crate) fn viewport(
         return None;
     }
     let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-    let edges = EDGES.load(Ordering::Relaxed);
+    let edges = selected_edges();
     let scale = f32::from_bits(SCALE.load(Ordering::Relaxed));
     let (left, top, viewport_width, viewport_height) =
         viewport_rect((width, height), minimap, edges, scale)?;
@@ -165,6 +189,17 @@ fn viewport_rect(
 #[cfg(test)]
 mod tests {
     use super::{viewport_rect, virtual_hud_explicit, virtual_size};
+
+    #[test]
+    fn native_5k_defaults_respect_explicit_opt_out_and_centered_layout() {
+        assert_eq!(virtual_hud_explicit(Some("0")), Some(false));
+        assert!(super::placement_edges(0, true));
+        assert!(!super::placement_edges(1, true));
+        assert!(!super::placement_edges(0, false));
+        assert!(super::placement_edges(2, false));
+        assert_eq!(virtual_size((5120, 2160), true, 1.0), Some((5120, 2160)));
+        assert_eq!(virtual_size((5120, 2160), true, 0.75), Some((6827, 2880)));
+    }
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]
