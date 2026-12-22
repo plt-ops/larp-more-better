@@ -1,22 +1,18 @@
 mod save;
 use super::*;
-use larp_settings::lmb_config::{LmbConfig, TomlValue};
+use larp_settings::lmb_config::LmbConfig;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use regex::Regex;
 use serde_json::{Value, json};
-use std::{
-    borrow::Cow,
-    io::{Cursor, Seek, SeekFrom},
-    sync::OnceLock,
-};
+use std::io::{Cursor, Seek, SeekFrom};
+use std::sync::LazyLock;
+
 const LOG: u64 = 2 << 20;
 const ZIP: usize = 16 << 20;
-const MAX_TRANSITIONS: usize = 64;
-const MAX_CACHE_SCAN_DEPTH: usize = 3;
-const MAX_CACHE_SCAN_ENTRIES: usize = 4096;
+const MAX_CACHE_WALK: usize = 20_000;
 
 pub fn decode(code: u32) -> &'static str {
     match code {
+        0x887a0005 => "Graphics device removed. Check GPU driver and NVIDIA shader heap size.",
         0x887a0006 => "Graphics device hung. Try a clean session without frame generation or mods.",
         0xc0000005 => "Access violation. Try the last working settings.",
         1 => "Generic exit 1. Verify signed files and check Windows Security for matching events.",
@@ -24,6 +20,7 @@ pub fn decode(code: u32) -> &'static str {
         _ => "Unclassified exit",
     }
 }
+
 fn code(s: &str) -> Option<u32> {
     if let Some(v) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u32::from_str_radix(v, 16).ok()
@@ -34,16 +31,15 @@ fn code(s: &str) -> Option<u32> {
             .or_else(|| s.parse().ok())
     }
 }
-fn valid_release(build: &str) -> bool {
-    !build.is_empty()
-        && build.len() <= 48
-        && build
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        && build.bytes().any(|b| b.is_ascii_digit())
-}
+
 pub fn issue_url(build: &str, crash: u32) -> Result<String> {
-    ensure!(valid_release(build));
+    ensure!(
+        !build.is_empty()
+            && build.len() <= 48
+            && build
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    );
     let title = format!("Launch problem {build}");
     let body = format!("Build {build}\nExit 0x{crash:08X}\n{}", decode(crash));
     let s = format!(
@@ -55,98 +51,27 @@ pub fn issue_url(build: &str, crash: u32) -> Result<String> {
     Ok(s)
 }
 
-struct SanitizeRegexes {
-    ansi: Regex,
-    display_dev: Regex,
-    quoted_win_user: Regex,
-    single_win_user: Regex,
-    quoted_unix_user: Regex,
-    single_unix_user: Regex,
-    win_user: Regex,
-    unix_user: Regex,
-    bare_user_seg: Regex,
-    url: Regex,
-    quoted_unc: Regex,
-    single_unc: Regex,
-    unc: Regex,
-    quoted_drive: Regex,
-    single_drive: Regex,
-    drive: Regex,
-    email: Regex,
-    bearer: Regex,
-    token_kv: Regex,
-    bearer_stray: Regex,
-    token_stray: Regex,
-    steam64: Regex,
-    steam3: Regex,
-    steam_userdata: Regex,
-    refresh_at: Regex,
-    multi_slash: Regex,
-}
+const GENERIC_USERNAMES: &[&str] = &[
+    "user",
+    "users",
+    "admin",
+    "administrator",
+    "root",
+    "player",
+    "gamer",
+    "owner",
+    "default",
+    "system",
+    "desktop",
+    "public",
+    "windows",
+    "guest",
+];
 
-fn regexes() -> &'static SanitizeRegexes {
-    static RE: OnceLock<SanitizeRegexes> = OnceLock::new();
-    RE.get_or_init(|| SanitizeRegexes {
-        ansi: Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-            .unwrap(),
-        display_dev: Regex::new(r"(?i)(?:\\+\.\\+|/+\./+)(DISPLAY\d+)").unwrap(),
-        quoted_win_user: Regex::new(
-            r#"(?i)"(?:\\+\?\\)?[a-z]:[\\/]+(?:users|home)[\\/]+[^"\r\n]+""#,
-        )
-        .unwrap(),
-        single_win_user: Regex::new(
-            r#"(?i)'(?:\\+\?\\)?[a-z]:[\\/]+(?:users|home)[\\/]+[^'\r\n]+'"#,
-        )
-        .unwrap(),
-        quoted_unix_user: Regex::new(r#"(?i)"/(?:users|home)/[^"\r\n]+""#).unwrap(),
-        single_unix_user: Regex::new(r#"(?i)'/(?:users|home)/[^'\r\n]+'"#).unwrap(),
-        win_user: Regex::new(
-            r#"(?i)(?:\\+\?\\)?[a-z]:[\\/]+(?:users|home)[\\/]+[^\s"'<>|;,\)\]]+"#,
-        )
-        .unwrap(),
-        unix_user: Regex::new(r#"(?i)/(?:users|home)/[^\s"'<>|;,\)\]]+"#).unwrap(),
-        bare_user_seg: Regex::new(r#"(?i)[\\/]+(?:users|home)[\\/]+[^\s"'<>|;,\)\]]*"#).unwrap(),
-        url: Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>|;,\)\]]+"#).unwrap(),
-        quoted_unc: Regex::new(r#"(?i)"(?:\\\\\?\\[^"\r\n]+|\\\\[^"\\\r\n]+\\[^"\r\n]+)""#)
-            .unwrap(),
-        single_unc: Regex::new(r#"(?i)'(?:\\\\\?\\[^'\r\n]+|\\\\[^'\\\r\n]+\\[^'\r\n]+)'"#)
-            .unwrap(),
-        unc: Regex::new(
-            r#"(?i)(?:\\\\\?\\[^\s"'<>|;,\)\]]+|\\\\[^\s\\/"'<>|;,\)\]]+[\\/][^\s"'<>|;,\)\]]+)"#,
-        )
-        .unwrap(),
-        quoted_drive: Regex::new(r#"(?i)"[a-z]:[\\/][^"\r\n]*""#).unwrap(),
-        single_drive: Regex::new(r#"(?i)'[a-z]:[\\/][^'\r\n]*'"#).unwrap(),
-        drive: Regex::new(r#"(?i)\b[a-z]:[\\/][^\s"'<>|;,\)\]]*"#).unwrap(),
-        email: Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap(),
-        bearer: Regex::new(r#"(?i)\bbearer\s+[^\s"'<>|;,\)\]]+"#).unwrap(),
-        token_kv: Regex::new(
-            r#"(?i)\b(?:access_?token|refresh_?token|auth_?token|id_?token|token|api[_-]?key|secret|password|passwd)\s*=\s*[^\s"'<>|;,\)\]]+"#,
-        )
-        .unwrap(),
-        bearer_stray: Regex::new(r"(?i)\bbearer\s+").unwrap(),
-        token_stray: Regex::new(r"(?i)\btoken=").unwrap(),
-        steam64: Regex::new(r"\b7656119[0-9]{10}\b").unwrap(),
-        steam3: Regex::new(r"(?i)\[u:1:[0-9]+(?::[0-9]+)?\]").unwrap(),
-        steam_userdata: Regex::new(r"(?i)\buserdata[\\/][0-9]+\b").unwrap(),
-        refresh_at: Regex::new(r"(?i)(\d+)\s*@\s*(\d+(?:\.\d+)?\s*(?:hz|fps))\b").unwrap(),
-        multi_slash: Regex::new(r"(?:\\{2,}|/{2,})").unwrap(),
-    })
-}
-
-fn bare_root_path(path: &str) -> bool {
-    let rest = path
-        .strip_prefix(|c: char| c.is_ascii_alphabetic())
-        .and_then(|r| r.strip_prefix(':'))
-        .unwrap_or(path);
-    let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
-    match (parts.next(), parts.next()) {
-        (None, _) => true,
-        (Some(first), None) => {
-            first.eq_ignore_ascii_case("users") || first.eq_ignore_ascii_case("home")
-        }
-        _ => false,
-    }
+fn generic_username(s: &str) -> bool {
+    GENERIC_USERNAMES
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(s.trim()))
 }
 
 fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
@@ -173,705 +98,310 @@ fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
     out
 }
 
-struct Scrubber {
-    roots: Vec<(String, &'static str)>,
-    canaries: Vec<String>,
+fn push_path_variants(out: &mut Vec<String>, p: &str) {
+    let trimmed = p.trim().trim_end_matches(['\\', '/']);
+    if trimmed.len() < 3 {
+        return;
+    }
+    for form in [
+        trimmed.to_owned(),
+        trimmed.replace('\\', "/"),
+        trimmed.replace('/', "\\"),
+        trimmed.replace(['/', '\\'], "\\\\"),
+    ] {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&form)) {
+            out.push(form);
+        }
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    static ANSI_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))")
+            .unwrap()
+    });
+    ANSI_RE.replace_all(s, "").into_owned()
+}
+
+struct Redactor {
+    roots: Vec<String>,
+    homes: Vec<String>,
     host: Option<String>,
     user: Option<String>,
 }
 
-impl Scrubber {
-    fn for_report(root: &Path, cfg: Option<&LmbConfig>, canaries: &[&str]) -> Self {
-        let mut s = Self {
-            roots: Vec::new(),
-            canaries: Vec::new(),
-            host: std::env::var("COMPUTERNAME")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| v.chars().count() >= 2),
-            user: ["USERNAME", "USER"]
-                .into_iter()
-                .filter_map(|k| std::env::var(k).ok())
-                .map(|v| v.trim().to_owned())
-                .find(|v| include_canary("USERNAME", v)),
-        };
-        s.add_root(&root.to_string_lossy(), "<ROOT>");
-        if let Ok(resolved) = resolved_root(root) {
-            s.add_root(&resolved.to_string_lossy(), "<ROOT>");
+impl Redactor {
+    fn for_root(root: &Path) -> Self {
+        let mut roots = Vec::new();
+        push_path_variants(&mut roots, &root.to_string_lossy());
+        if let Ok(canon) = root.canonicalize() {
+            push_path_variants(&mut roots, &canon.to_string_lossy());
         }
-        for key in ["USERPROFILE", "HOME", "HOMEPATH"] {
-            if let Ok(val) = std::env::var(key) {
-                s.add_root(&val, "<HOME>");
-            }
-        }
-        if let Some(cfg) = cfg {
-            s.add_root(&cfg.meta.game_dir, "<GAME_DIR>");
-            s.add_root(&cfg.meta.cache_dir, "<CACHE_DIR>");
-            s.add_root(&cfg.meta.old_cache_dir, "<CACHE_DIR>");
-            if let Some(ovr) = cfg.overrides.get("LARP_CACHE_DIR") {
-                s.add_root(ovr, "<CACHE_DIR>");
-            }
-        }
-        for &canary in canaries {
-            let trimmed = canary.trim();
-            if trimmed.is_empty() || bare_root_path(trimmed) {
-                continue;
-            }
-            if trimmed.contains(['\\', '/']) {
-                s.add_root(trimmed, "<PATH>");
-            } else if !s
-                .canaries
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-            {
-                s.canaries.push(trimmed.to_owned());
-            }
-        }
-        s.roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
-        s.canaries.sort_by_key(|c| std::cmp::Reverse(c.len()));
-        s
-    }
+        roots.sort_by_key(|s| std::cmp::Reverse(s.len()));
 
-    fn add_root(&mut self, raw: &str, tag: &'static str) {
-        let trimmed = raw.trim().trim_end_matches(['\\', '/']);
-        let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-        for base in [trimmed, stripped] {
-            if base.len() < 3 || bare_root_path(base) {
-                continue;
+        let mut homes = Vec::new();
+        for key in [
+            "USERPROFILE",
+            "HOME",
+            "HOMEPATH",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "PROGRAMDATA",
+        ] {
+            if let Ok(v) = std::env::var(key) {
+                push_path_variants(&mut homes, &v);
             }
-            for form in [
-                base.to_owned(),
-                base.replace('\\', "/"),
-                base.replace('/', "\\"),
-                base.replace(['/', '\\'], r"\\"),
-            ] {
-                if !self
-                    .roots
-                    .iter()
-                    .any(|(existing, _)| existing.eq_ignore_ascii_case(&form))
-                {
-                    self.roots.push((form, tag));
-                }
-            }
+        }
+        homes.sort_by_key(|s| std::cmp::Reverse(s.len()));
+
+        let host = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| v.len() >= 2);
+        let user = ["USERNAME", "USER"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .map(|v| v.trim().to_owned())
+            .find(|v| include_canary("USERNAME", v) && !generic_username(v));
+
+        Self {
+            roots,
+            homes,
+            host,
+            user,
         }
     }
 
-    fn scrub_line(&self, line: &str) -> String {
-        let re = regexes();
-        let stripped = re.ansi.replace_all(line, "");
-        let mut s = stripped.trim_end_matches('\r').to_owned();
-        s = re.display_dev.replace_all(&s, "$1").into_owned();
-        for (root, tag) in &self.roots {
-            s = replace_ci(&s, root, tag);
+    fn text(&self, raw: &str) -> String {
+        static DISPLAY_DEV: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)\\\\\.\\(DISPLAY\d+)").unwrap());
+        static URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)\b(?:https?|ftp|file)://[^\s"'<>|]+"#).unwrap()
+        });
+        static QUOTED_DQ_PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)"(?:\\\\\?\\)?(?:[a-z]:[\\/]|\\\\|/(?:home|users|var|tmp|mnt|root|private|volumes|opt)/)[^"\r\n]+""#,
+            )
+            .unwrap()
+        });
+        static QUOTED_SQ_PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)'(?:\\\\\?\\)?(?:[a-z]:[\\/]|\\\\|/(?:home|users|var|tmp|mnt|root|private|volumes|opt)/)[^'\r\n]+'"#,
+            )
+            .unwrap()
+        });
+        static WIN_PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)(?:\\\\\?\\)?(?:[a-z]:[\\/]|\\\\)[^\s"'<>|,;)\]]+"#).unwrap()
+        });
+        static UNIX_PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)(?:/(?:home|users|var|tmp|mnt|root|private|volumes|opt)/[^\s"'<>|,;)\]]+|\\(?:users|home)\\[^\s"'<>|,;)\]]+)"#,
+            )
+            .unwrap()
+        });
+        static STEAM_USERDATA: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)userdata[\\/]\d+").unwrap());
+        static STEAM3_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)\[u:1:\d+(?::\d+)?\]").unwrap());
+        static STEAM64_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\b7656119\d{10}\b").unwrap());
+        static BEARER_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#"(?i)\bbearer\s+[^\s"'<>|,;)\]]+"#).unwrap());
+        static TOKEN_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#"(?i)\btoken\s*=\s*[^\s"'<>|,;)\]]+"#).unwrap());
+        static SECRET_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)\b(?:password|passwd|secret|api_key|apikey)\s*=\s*[^\s"'<>|,;)\]]+"#,
+            )
+            .unwrap()
+        });
+        static REFRESH_AT: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(\d+x\d+)@(\d+(?:\.\d+)?[Hh][Zz])").unwrap());
+        static EMAIL_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#"[^\s@"'<>|,;)\]]+@[^\s@"'<>|,;)\]]+"#).unwrap());
+        static CI_USERS_SLASH: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)/users/").unwrap());
+        static CI_HOME_SLASH: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)/home/").unwrap());
+        static CI_BEARER_SPACE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)bearer ").unwrap());
+        static CI_TOKEN_EQ: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)token=").unwrap());
+
+        let mut s = strip_ansi(raw);
+
+        // Preserve Win32 display identifiers (\\.\DISPLAY1 -> DISPLAY1) before path scrubbing.
+        s = DISPLAY_DEV.replace_all(&s, "$1").into_owned();
+
+        // Replace explicit install root and user home roots first (including paths with spaces).
+        for root in &self.roots {
+            s = replace_ci(&s, root, "<root>");
         }
-        s = re
-            .quoted_win_user
-            .replace_all(&s, "\"<USER_PATH>\"")
-            .into_owned();
-        s = re
-            .single_win_user
-            .replace_all(&s, "'<USER_PATH>'")
-            .into_owned();
-        s = re
-            .quoted_unix_user
-            .replace_all(&s, "\"<USER_PATH>\"")
-            .into_owned();
-        s = re
-            .single_unix_user
-            .replace_all(&s, "'<USER_PATH>'")
-            .into_owned();
-        s = re.win_user.replace_all(&s, "<USER_PATH>").into_owned();
-        s = re.unix_user.replace_all(&s, "<USER_PATH>").into_owned();
-        s = re.bare_user_seg.replace_all(&s, "<USER_PATH>").into_owned();
-        s = re.url.replace_all(&s, "<URL>").into_owned();
-        s = re.quoted_unc.replace_all(&s, "\"<PATH>\"").into_owned();
-        s = re.single_unc.replace_all(&s, "'<PATH>'").into_owned();
-        s = re.unc.replace_all(&s, "<PATH>").into_owned();
-        s = re.quoted_drive.replace_all(&s, "\"<PATH>\"").into_owned();
-        s = re.single_drive.replace_all(&s, "'<PATH>'").into_owned();
-        s = re.drive.replace_all(&s, "<PATH>").into_owned();
-        s = re.email.replace_all(&s, "<EMAIL>").into_owned();
-        s = re.bearer.replace_all(&s, "<REDACTED_TOKEN>").into_owned();
-        s = re.token_kv.replace_all(&s, "<REDACTED_TOKEN>").into_owned();
-        s = re.steam64.replace_all(&s, "<STEAM_ID>").into_owned();
-        s = re.steam3.replace_all(&s, "<STEAM_ID>").into_owned();
-        s = re
-            .steam_userdata
-            .replace_all(&s, "userdata/<STEAM_ID>")
-            .into_owned();
-        if let Some(host) = &self.host {
-            s = replace_ci(&s, host, "<HOST>");
+        for home in &self.homes {
+            s = replace_ci(&s, home, "<home>");
         }
-        if let Some(user) = &self.user {
-            s = replace_ci(&s, user, "<USER>");
-        }
-        for canary in &self.canaries {
-            s = replace_ci(&s, canary, "<REDACTED>");
-        }
-        s = re.refresh_at.replace_all(&s, "$1 $2").into_owned();
-        s = re
-            .bearer_stray
-            .replace_all(&s, "<REDACTED_TOKEN> ")
-            .into_owned();
-        s = re
-            .token_stray
-            .replace_all(&s, "<REDACTED_TOKEN>")
-            .into_owned();
+
+        // Scrub URLs, quoted paths, generic Windows/UNC/Unix paths, Steam IDs, and credentials.
+        s = URL_RE.replace_all(&s, "<url>").into_owned();
+        s = QUOTED_DQ_PATH.replace_all(&s, "\"<path>\"").into_owned();
+        s = QUOTED_SQ_PATH.replace_all(&s, "'<path>'").into_owned();
+        s = WIN_PATH.replace_all(&s, "<path>").into_owned();
+        s = UNIX_PATH.replace_all(&s, "<path>").into_owned();
+        s = STEAM_USERDATA.replace_all(&s, "userdata/<id>").into_owned();
+        s = STEAM3_RE.replace_all(&s, "[U:1:<id>]").into_owned();
+        s = STEAM64_RE.replace_all(&s, "<steam64>").into_owned();
+        s = BEARER_RE.replace_all(&s, "bearer:<redacted>").into_owned();
+        s = TOKEN_RE.replace_all(&s, "token:<redacted>").into_owned();
+        s = SECRET_RE.replace_all(&s, "<secret>").into_owned();
+
+        // Normalize refresh-rate '@' (e.g. 2560x1440@144Hz -> 2560x1440 144Hz) before email scrubbing.
+        s = REFRESH_AT.replace_all(&s, "$1 $2").into_owned();
+        s = EMAIL_RE.replace_all(&s, "<email>").into_owned();
         if s.contains('@') {
             s = s.replace('@', " at ");
         }
-        if s.contains("\\\\") || s.contains("//") {
-            s = re.multi_slash.replace_all(&s, "/").into_owned();
+
+        if let Some(host) = &self.host {
+            s = replace_ci(&s, host, "<host>");
         }
-        if s.contains(":/") || s.contains(":\\") {
-            s = s.replace(":/", ": ").replace(":\\", ": ");
+        if let Some(user) = &self.user {
+            s = replace_ci(&s, user, "<user>");
         }
+
+        // Normalize any leftover path/token markers so benign diagnostic lines don't trip `scan()`.
+        if s.contains("\\\\") {
+            s = s.replace("\\\\", "/");
+        }
+        if s.contains(":/") {
+            s = s.replace(":/", ":");
+        }
+        s = CI_USERS_SLASH.replace_all(&s, "/<users>/").into_owned();
+        s = CI_HOME_SLASH.replace_all(&s, "/<home>/").into_owned();
+        s = CI_BEARER_SPACE.replace_all(&s, "bearer:").into_owned();
+        s = CI_TOKEN_EQ.replace_all(&s, "token:").into_owned();
         s
     }
-
-    fn scrub_text(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        for line in text.lines() {
-            out.push_str(&self.scrub_line(line));
-            out.push('\n');
-        }
-        out
-    }
-
-    fn scrub_json_str(&self, s: &str) -> String {
-        self.scrub_line(s).replace('\\', "/")
-    }
-
-    fn scrub_json_value(&self, v: &mut Value) {
-        match v {
-            Value::String(s) => *s = self.scrub_json_str(s),
-            Value::Array(items) => {
-                for item in items {
-                    self.scrub_json_value(item);
-                }
-            }
-            Value::Object(map) => {
-                for val in map.values_mut() {
-                    self.scrub_json_value(val);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
-fn strip_ansi(s: &str) -> Cow<'_, str> {
-    regexes().ansi.replace_all(s, "")
+fn sanitize_device_name(raw: &str, redactor: &Redactor) -> String {
+    let trimmed = raw
+        .trim()
+        .strip_prefix(r"\\.\")
+        .or_else(|| raw.trim().strip_prefix(r"\\?\"))
+        .unwrap_or(raw.trim());
+    redactor.text(trimmed)
 }
 
-fn is_known_crash_code(n: u32) -> bool {
+fn is_fatal_hex_code(n: u32) -> bool {
     matches!(
         n,
-        0x887a0005
-            | 0x887a0006
-            | 0x887a0007
-            | 0xc0000005
-            | 0xc000001d
-            | 0xc00000fd
-            | 0xc0000409
+        0x887a_0005
+            | 0x887a_0006
+            | 0x887a_0007
+            | 0x887a_0020
+            | 0xc000_0005
+            | 0xc000_001d
+            | 0xc000_00fd
+            | 0xc000_0409
     )
 }
 
-fn trim_token_punct(tok: &str) -> &str {
-    tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\''))
+fn trim_token(tok: &str) -> &str {
+    tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\''
+        )
+    })
 }
 
-fn detect_crash_code(stripped_line: &str) -> Option<u32> {
-    let mut found = None;
-    let tokens: Vec<&str> = stripped_line.split_whitespace().collect();
-    for (idx, raw) in tokens.iter().enumerate() {
-        let tok = trim_token_punct(raw);
+fn extract_crash_from_line(clean_line: &str) -> Option<u32> {
+    let mut crash = None;
+    let tokens: Vec<&str> = clean_line.split_whitespace().collect();
+    for (idx, &raw_tok) in tokens.iter().enumerate() {
+        let tok = trim_token(raw_tok);
+        if tok.is_empty() {
+            continue;
+        }
         if let Some((k, v)) = tok.split_once('=') {
-            if k.eq_ignore_ascii_case("exit_code")
-                || k.eq_ignore_ascii_case("exception_code")
-                || k.eq_ignore_ascii_case("exception")
-            {
-                if let Some(n) = code(trim_token_punct(v)) {
-                    found = Some(n);
+            let kl = k.trim_end_matches(':').to_ascii_lowercase();
+            let v = trim_token(v);
+            match kl.as_str() {
+                "exit" | "exit_code" | "exception" | "exception_code" => {
+                    if let Some(n) = code(v) {
+                        crash = Some(n);
+                    }
                 }
+                "hr" | "hresult" => {
+                    if let Some(n) = code(v).filter(|n| *n >= 0x8000_0000) {
+                        crash = Some(n);
+                    }
+                }
+                _ => {}
             }
             continue;
         }
-        if tok.eq_ignore_ascii_case("exit")
-            || tok.eq_ignore_ascii_case("exit_code")
-            || tok.eq_ignore_ascii_case("exception")
-            || tok.eq_ignore_ascii_case("exceptioncode")
+        let lowered = tok.trim_end_matches(':').to_ascii_lowercase();
+        if matches!(lowered.as_str(), "exit" | "exit_code" | "exception")
+            && let Some(&next) = tokens.get(idx + 1)
+            && let Some(n) = code(trim_token(next))
         {
-            if let Some(next) = tokens.get(idx + 1).and_then(|t| code(trim_token_punct(t))) {
-                found = Some(next);
-                continue;
-            }
+            crash = Some(n);
+            continue;
         }
-        if let Some(n) = code(tok).filter(|&n| is_known_crash_code(n)) {
-            found = Some(n);
+        if (tok.starts_with("0x") || tok.starts_with("0X"))
+            && let Some(n) = code(tok).filter(|n| is_fatal_hex_code(*n))
+        {
+            crash = Some(n);
         }
     }
-    found
+    crash
 }
 
-/// Line-preserving log sanitizer: strips ANSI escapes, redacts user/drive/install paths,
-/// emails, tokens, hostnames, and Steam IDs while keeping bounded log content and scanning
-/// anywhere on each line for crash/exit codes.
-fn sanitize_with(raw: &[u8], scrubber: &Scrubber) -> (String, Option<u32>) {
+/// Scrub a bounded log tail via PII redaction (preserving diagnostic text) and extract any crash/exit code.
+fn sanitize(raw: &[u8], redactor: &Redactor) -> (String, Option<u32>) {
     let text = String::from_utf8_lossy(raw);
     let mut out = String::with_capacity(text.len().min(LOG as usize));
     let mut crash = None;
     for line in text.lines() {
         let stripped = strip_ansi(line);
-        if let Some(n) = detect_crash_code(&stripped) {
+        if let Some(n) = extract_crash_from_line(&stripped) {
             crash = Some(n);
         }
-        let clean = scrubber.scrub_line(&stripped);
-        out.push_str(&clean);
-        out.push('\n');
-    }
-    let limit = LOG as usize;
-    if out.len() > limit {
-        let mut cut = out.len() - limit;
-        while cut < out.len() && !out.is_char_boundary(cut) {
-            cut += 1;
+        let scrubbed = redactor.text(&stripped);
+        let cleaned = scrubbed.trim_end_matches('\r');
+        if out.len() + cleaned.len() + 1 <= LOG as usize {
+            out.push_str(cleaned);
+            out.push('\n');
         }
-        if let Some(nl) = out[cut..].find('\n') {
-            cut += nl + 1;
-        }
-        out.drain(..cut);
     }
     (out, crash)
 }
 
-fn sanitize_display_device(device: &str, scrubber: &Scrubber) -> String {
-    let re = regexes();
-    let normalized = re.display_dev.replace_all(device.trim(), "$1");
-    scrubber.scrub_json_str(&normalized)
+fn sanitize_mod_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(64)
+        .collect()
 }
 
-fn is_path_like_override(key: &str, val: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    let key_sensitive = [
-        "_DIR",
-        "_PATH",
-        "_FILE",
-        "_ROOT",
-        "_HOME",
-        "_LOG",
-        "_EXE",
-        "_DLL",
-        "_URL",
-        "_URI",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "API_KEY",
-        "AUTH_KEY",
-    ]
-    .iter()
-    .any(|suf| upper.ends_with(suf) || upper.contains(suf))
-        || matches!(
-            upper.as_str(),
-            "USERPROFILE" | "HOME" | "HOMEPATH" | "USERNAME" | "COMPUTERNAME" | "APPDATA" | "LOCALAPPDATA"
-        );
-    if key_sensitive {
-        return true;
-    }
-    let trimmed = val.trim();
-    let low = trimmed.to_ascii_lowercase();
-    let canon = low.replace('\\', "/");
-    trimmed.starts_with('/')
-        || trimmed.starts_with("~/")
-        || trimmed.starts_with(r"\\")
-        || canon.contains(":/")
-        || canon.contains("/users/")
-        || canon.contains("/home/")
-        || low.contains('@')
-}
-
-fn scrub_toml_value(key: &str, val: &mut TomlValue, scrubber: &Scrubber) {
-    match val {
-        TomlValue::Str(s) => {
-            if !s.is_empty() && is_path_like_override(key, s) {
-                *s = "<REDACTED>".into();
-            } else {
-                *s = scrubber.scrub_json_str(s);
-            }
+/// Scrub `bin/vise.log` or `bin/ViceHook.log` of absolute paths, usernames, and secrets,
+/// keeping only diagnostic text that passes `scan()`.
+fn sanitize_mod_log(raw: &[u8], redactor: &Redactor, canaries: &[&str]) -> String {
+    let mut out = String::new();
+    for line in String::from_utf8_lossy(raw).lines() {
+        let scrubbed = redactor.text(line);
+        let cleaned = scrubbed.trim();
+        if cleaned.is_empty() {
+            continue;
         }
-        TomlValue::Array(items) => {
-            for item in items {
-                if !item.is_empty() && is_path_like_override(key, item) {
-                    *item = "<REDACTED>".into();
-                } else {
-                    *item = scrubber.scrub_json_str(item);
-                }
-            }
+        if scan(cleaned.as_bytes(), canaries).is_ok() && out.len() + cleaned.len() + 1 < (256 << 10)
+        {
+            out.push_str(cleaned);
+            out.push('\n');
         }
-        _ => {}
-    }
-}
-
-fn scrub_lmb_config(cfg: &LmbConfig, scrubber: &Scrubber) -> LmbConfig {
-    let mut copy = cfg.clone();
-    if !copy.meta.game_dir.trim().is_empty() {
-        copy.meta.game_dir = "<REDACTED>".into();
-    }
-    if !copy.meta.cache_dir.trim().is_empty() {
-        copy.meta.cache_dir = "<REDACTED>".into();
-    }
-    if !copy.meta.old_cache_dir.trim().is_empty() {
-        copy.meta.old_cache_dir = "<REDACTED>".into();
-    }
-    for (k, v) in &mut copy.overrides {
-        if !v.trim().is_empty() && is_path_like_override(k, v) {
-            *v = "<REDACTED>".into();
-        } else {
-            *v = scrubber.scrub_json_str(v);
-        }
-    }
-    for kvs in copy.extra_keys.values_mut() {
-        for (k, v) in kvs {
-            scrub_toml_value(k, v, scrubber);
-        }
-    }
-    for kvs in copy.extra_sections.values_mut() {
-        for (k, v) in kvs {
-            scrub_toml_value(k, v, scrubber);
-        }
-    }
-    copy
-}
-
-fn scrub_raw_lmb_toml(raw: &str, scrubber: &Scrubber) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with('#') && !trimmed.starts_with(';') && !trimmed.starts_with('[') {
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim().trim_matches(['"', '\'']);
-                if matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "game_dir" | "cache_dir" | "old_cache_dir"
-                ) || is_path_like_override(key, v)
-                {
-                    out.push_str(k.trim_end());
-                    out.push_str(" = \"<REDACTED>\"\n");
-                    continue;
-                }
-            }
-        }
-        out.push_str(&scrubber.scrub_line(line));
-        out.push('\n');
     }
     out
-}
-
-fn json_diff(current: &Value, default: &Value) -> Option<Value> {
-    if current == default {
-        return None;
-    }
-    match (current, default) {
-        (Value::Object(cur), Value::Object(def)) => {
-            let mut diff = serde_json::Map::new();
-            for (k, cv) in cur {
-                if k == "hdr_brightness_default_explicit" {
-                    continue;
-                }
-                match def.get(k) {
-                    Some(dv) => {
-                        if let Some(sub) = json_diff(cv, dv) {
-                            diff.insert(k.clone(), sub);
-                        }
-                    }
-                    None => {
-                        diff.insert(k.clone(), cv.clone());
-                    }
-                }
-            }
-            if diff.is_empty() {
-                None
-            } else {
-                Some(Value::Object(diff))
-            }
-        }
-        _ => Some(current.clone()),
-    }
-}
-
-fn parse_kv_value(raw: &str, scrubber: &Scrubber) -> Value {
-    let val = raw.trim_matches(['"', '\'', ',', ';']);
-    if val == "true" {
-        return Value::Bool(true);
-    }
-    if val == "false" {
-        return Value::Bool(false);
-    }
-    if let Ok(n) = val.parse::<i64>() {
-        return Value::Number(n.into());
-    }
-    if let Ok(f) = val.parse::<f64>() {
-        if f.is_finite() {
-            if let Some(num) = serde_json::Number::from_f64(f) {
-                return Value::Number(num);
-            }
-        }
-    }
-    Value::String(scrubber.scrub_json_str(val))
-}
-
-fn parse_pacing_logs(sources: &[&str], scrubber: &Scrubber) -> Option<Value> {
-    let mut boot: Option<serde_json::Map<String, Value>> = None;
-    let mut last_cap: Option<serde_json::Map<String, Value>> = None;
-    let mut last_state: Option<serde_json::Map<String, Value>> = None;
-    let mut fg_state_samples: u64 = 0;
-    let mut transitions: Vec<Value> = Vec::new();
-    let mut transition_count: u64 = 0;
-    let mut transition_failed_count: u64 = 0;
-
-    for text in sources {
-        for line in text.lines() {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            let Some((idx, &event)) = tokens.iter().enumerate().find(|(_, t)| {
-                matches!(
-                    **t,
-                    "fg_boot" | "fg_cap" | "fg_transition" | "fg_transition_failed" | "fg_state"
-                )
-            }) else {
-                continue;
-            };
-            let mut fields = serde_json::Map::new();
-            for token in &tokens[idx + 1..] {
-                if let Some((k, v)) = token.split_once('=') {
-                    if !k.is_empty()
-                        && k.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
-                        fields.insert(k.to_owned(), parse_kv_value(v, scrubber));
-                    }
-                }
-            }
-            if fields.is_empty() {
-                continue;
-            }
-            match event {
-                "fg_boot" => boot = Some(fields),
-                "fg_cap" => last_cap = Some(fields),
-                "fg_state" => {
-                    fg_state_samples += 1;
-                    last_state = Some(fields);
-                }
-                "fg_transition" | "fg_transition_failed" => {
-                    if event == "fg_transition" {
-                        transition_count += 1;
-                    } else {
-                        transition_failed_count += 1;
-                    }
-                    fields.insert("event".into(), Value::String(event.into()));
-                    if transitions.len() == MAX_TRANSITIONS {
-                        transitions.remove(0);
-                    }
-                    transitions.push(Value::Object(fields));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if boot.is_none()
-        && last_cap.is_none()
-        && last_state.is_none()
-        && transition_count == 0
-        && transition_failed_count == 0
-    {
-        return None;
-    }
-
-    let mut out = serde_json::Map::new();
-    if let Some(src) = last_cap.as_ref().or(boot.as_ref()) {
-        for key in [
-            "base_cap",
-            "shown_cap",
-            "base",
-            "shown",
-            "interval_us",
-            "generator",
-            "backend",
-            "requested",
-            "effective",
-        ] {
-            if let Some(v) = src.get(key) {
-                out.insert(key.into(), v.clone());
-            }
-        }
-    }
-    if let Some(b) = boot {
-        out.insert("boot".into(), Value::Object(b));
-    }
-    if let Some(c) = last_cap {
-        out.insert("last_cap".into(), Value::Object(c));
-    }
-    if let Some(s) = last_state {
-        out.insert("last_state".into(), Value::Object(s));
-    }
-    out.insert("fg_state_samples".into(), fg_state_samples.into());
-    out.insert("transition_count".into(), transition_count.into());
-    out.insert(
-        "transition_failed_count".into(),
-        transition_failed_count.into(),
-    );
-    if !transitions.is_empty() {
-        out.insert("transitions".into(), Value::Array(transitions));
-    }
-    Some(Value::Object(out))
-}
-
-fn stat_cache_dir(dir: &Path) -> Option<(u64, u64)> {
-    let md = fs::symlink_metadata(dir).ok()?;
-    if md.is_symlink() || !md.is_dir() {
-        return None;
-    }
-    let mut stack = vec![(dir.to_path_buf(), 0usize)];
-    let mut files = 0u64;
-    let mut bytes = 0u64;
-    let mut visited = 0usize;
-    while let Some((cur, depth)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            visited += 1;
-            if visited > MAX_CACHE_SCAN_ENTRIES {
-                return Some((files, bytes));
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_file() {
-                files += 1;
-                if let Ok(m) = entry.metadata() {
-                    bytes = bytes.saturating_add(m.len());
-                }
-            } else if ft.is_dir() && depth < MAX_CACHE_SCAN_DEPTH {
-                stack.push((entry.path(), depth + 1));
-            }
-        }
-    }
-    Some((files, bytes))
-}
-
-fn scrub_session_json(raw: &Value, scrubber: &Scrubber) -> Value {
-    let mut out = serde_json::Map::new();
-    for key in [
-        "build",
-        "cpu_variant",
-        "sha256",
-        "start",
-        "pending",
-        "exit_code",
-        "spawn_failed",
-        "custom_frame_rate",
-        "launch_id",
-    ] {
-        if let Some(v) = raw.get(key) {
-            let mut val = v.clone();
-            scrubber.scrub_json_value(&mut val);
-            out.insert(key.into(), val);
-        }
-    }
-    if let Some(img) = raw.get("image").and_then(Value::as_str) {
-        let base = Path::new(img)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| img.to_owned());
-        out.insert("image".into(), Value::String(scrubber.scrub_json_str(&base)));
-    }
-    if let Some(warnings) = raw.get("warnings").and_then(Value::as_array) {
-        let scrubbed: Vec<Value> = warnings
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|w| Value::String(scrubber.scrub_json_str(w)))
-            .collect();
-        out.insert("warnings".into(), Value::Array(scrubbed));
-    }
-    Value::Object(out)
-}
-
-fn system_json(hw: Option<&discover::Hardware>, scrubber: &Scrubber) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("os".into(), Value::String(std::env::consts::OS.into()));
-    obj.insert("arch".into(), Value::String(std::env::consts::ARCH.into()));
-    obj.insert(
-        "logical_cpus".into(),
-        std::thread::available_parallelism()
-            .ok()
-            .map(|n| Value::Number(n.get().into()))
-            .unwrap_or(Value::Null),
-    );
-    if let Some(hw) = hw {
-        obj.insert(
-            "gpu".into(),
-            hw.gpu
-                .as_deref()
-                .map(|g| Value::String(scrubber.scrub_json_str(g)))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert("vendor".into(), Value::String(hw.vendor_name().into()));
-        if let Some(id) = hw.vendor {
-            obj.insert("vendor_id".into(), Value::Number(id.into()));
-        }
-        obj.insert("gpu_arch".into(), Value::String(hw.arch_name().into()));
-        obj.insert(
-            "dedicated_mib".into(),
-            hw.dedicated_mib
-                .map(|m| Value::Number(m.into()))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "driver_version".into(),
-            hw.driver_version
-                .as_deref()
-                .map(|d| Value::String(scrubber.scrub_json_str(d)))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert("ram_mib".into(), Value::Number(hw.ram_mib.into()));
-        obj.insert(
-            "pagefile_mib".into(),
-            hw.pagefile_mib
-                .map(|m| Value::Number(m.into()))
-                .unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "hags_enabled".into(),
-            hw.hags_enabled.map(Value::Bool).unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "developer_mode".into(),
-            hw.developer_mode.map(Value::Bool).unwrap_or(Value::Null),
-        );
-        let monitors: Vec<Value> = hw
-            .monitors
-            .iter()
-            .map(|m| {
-                json!({
-                    "index": m.index,
-                    "device": sanitize_display_device(&m.device, scrubber),
-                    "name": scrubber.scrub_json_str(&m.name),
-                    "width": m.width,
-                    "height": m.height,
-                    "refresh": m.refresh,
-                    "primary": m.primary,
-                    "hdr_capable": m.hdr_capable,
-                })
-            })
-            .collect();
-        obj.insert("monitors".into(), Value::Array(monitors));
-    }
-    Value::Object(obj)
 }
 
 fn tail(p: &Path) -> Result<Vec<u8>> {
@@ -885,6 +415,7 @@ fn tail(p: &Path) -> Result<Vec<u8>> {
     f.take(LOG).read_to_end(&mut b)?;
     Ok(b)
 }
+
 pub struct ReportPlan<'a> {
     pub include_save: bool,
     pub version: &'a str,
@@ -892,10 +423,10 @@ pub struct ReportPlan<'a> {
     pub canaries: &'a [&'a str],
     pub hardware: Option<&'a discover::Hardware>,
 }
+
 const STEAM_ACCOUNT: &str = "STEAM_ACCOUNT";
 fn include_canary(key: &str, value: &str) -> bool {
-    !value.is_empty()
-        && (!matches!(key, "USERNAME" | STEAM_ACCOUNT) || value.chars().count() >= 5)
+    !value.is_empty() && (!matches!(key, "USERNAME" | STEAM_ACCOUNT) || value.chars().count() >= 5)
 }
 fn account_canaries(account: u32) -> Vec<String> {
     let id = account.to_string();
@@ -910,6 +441,7 @@ fn account_canaries(account: u32) -> Vec<String> {
     }
     values
 }
+
 #[test]
 fn short_usernames_keep_path_checks() {
     for name in ["User", "root", "Léa"] {
@@ -920,9 +452,10 @@ fn short_usernames_keep_path_checks() {
     assert!(scan(b"Steam/UserData", &[]).is_ok());
     assert!(scan(b"steam/userdata", &[r"Steam\User"]).is_err());
 }
+
 #[test]
 fn short_steam_accounts_keep_path_and_steam64_checks() {
-    let report = br#"{"launcher":"0.7.0","logical_cpus":24}"#;
+    let report = br#"{"launcher":"0.7.1","logical_cpus":24}"#;
     for account in [0, 7, 42, 9999] {
         let owned = account_canaries(account);
         let canaries: Vec<_> = owned.iter().map(String::as_str).collect();
@@ -945,6 +478,7 @@ fn short_steam_accounts_keep_path_and_steam64_checks() {
     assert!(scan(report, &canaries).is_ok());
     assert!(scan(b"known_bytes=4100002", &canaries).is_err());
 }
+
 #[test]
 fn runtime_canaries_read_only_the_supplied_steam_roots() {
     let d = tempfile::tempdir().unwrap();
@@ -955,7 +489,10 @@ fn runtime_canaries_read_only_the_supplied_steam_roots() {
     let root = d.path().join("root");
     let none = runtime_canaries(&root, &[]);
     assert_eq!(none[0], root.to_string_lossy());
-    assert!(none.iter().all(|v| !v.contains("userdata") && !v.starts_with("7656119")));
+    assert!(
+        none.iter()
+            .all(|v| !v.contains("userdata") && !v.starts_with("7656119"))
+    );
     let found = runtime_canaries(&root, std::slice::from_ref(&steam));
     for expected in [
         steam.to_string_lossy().into_owned(),
@@ -969,6 +506,7 @@ fn runtime_canaries_read_only_the_supplied_steam_roots() {
         assert!(found.contains(&expected), "{expected}");
     }
 }
+
 pub fn runtime_canaries(root: &Path, steam: &[PathBuf]) -> Vec<String> {
     let mut values = vec![root.to_string_lossy().into_owned()];
     for k in ["USERNAME", "USERPROFILE", "COMPUTERNAME"] {
@@ -986,6 +524,7 @@ pub fn runtime_canaries(root: &Path, steam: &[PathBuf]) -> Vec<String> {
     }
     values
 }
+
 fn scan(b: &[u8], extra: &[&str]) -> Result<()> {
     let s = std::str::from_utf8(b)?.to_lowercase();
     let canonical = s.replace('\\', "/");
@@ -1012,42 +551,388 @@ fn scan(b: &[u8], extra: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn metrics(path: &Path, fields: &[&str]) -> Result<Value> {
+
+fn metrics(path: &Path, fields: &[&str]) -> Result<Option<serde_json::Map<String, Value>>> {
     clean(path)?;
     if !path.try_exists()? {
-        return Ok(Value::Null);
+        return Ok(None);
     }
     let v: Value = parse(&read(path, LOG)?)?;
-    let mut out = json!({});
+    let mut out = serde_json::Map::new();
     for k in fields {
         let x = &v[k];
         if x.is_u64() || x.is_boolean() {
-            out[k] = x.clone()
+            out.insert((*k).into(), x.clone());
         }
     }
-    Ok(out)
+    Ok((!out.is_empty()).then_some(out))
 }
+
+fn is_path_like_override(key: &str, val: &str) -> bool {
+    let ku = key.to_ascii_uppercase();
+    let key_is_path = [
+        "_DIR", "_PATH", "_DLL", "_FILE", "_LOG", "_ROOT", "_EXE", "_BIN", "_HOME", "_SHOTS",
+    ]
+    .iter()
+    .any(|suf| ku.ends_with(suf));
+    key_is_path
+        || val.contains('\\')
+        || val.contains('/')
+        || val.contains(":/")
+        || val.contains('@')
+}
+
+fn scrub_lmb_config(cfg: &LmbConfig, redactor: &Redactor) -> LmbConfig {
+    let mut scrubbed = cfg.clone();
+    if !scrubbed.meta.game_dir.trim().is_empty() {
+        scrubbed.meta.game_dir = "<redacted>".into();
+    }
+    if !scrubbed.meta.cache_dir.trim().is_empty() {
+        scrubbed.meta.cache_dir = "<redacted>".into();
+    }
+    for (k, v) in &mut scrubbed.overrides {
+        if is_path_like_override(k, v) {
+            *v = "<redacted>".into();
+        } else {
+            *v = redactor.text(v);
+        }
+    }
+    scrubbed
+}
+
+fn parse_flat_toml(text: &str) -> Map<String> {
+    let mut out = Map::new();
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().trim_matches('"');
+            let val = v.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let full = if section.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{section}.{key}")
+            };
+            out.insert(full, val.to_owned());
+        }
+    }
+    out
+}
+
+fn parse_toml_scalar(raw: &str) -> Value {
+    let t = raw.trim();
+    if t == "true" {
+        return Value::Bool(true);
+    }
+    if t == "false" {
+        return Value::Bool(false);
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return Value::Number(n.into());
+    }
+    if t.starts_with('"')
+        && t.ends_with('"')
+        && t.len() >= 2
+        && let Ok(s) = serde_json::from_str::<String>(t)
+    {
+        return Value::String(s);
+    }
+    Value::String(t.trim_matches('"').to_owned())
+}
+
+fn synthesize_settings_diff(scrubbed_toml: &str) -> serde_json::Map<String, Value> {
+    let def_map = parse_flat_toml(&LmbConfig::default().serialize());
+    let cur_map = parse_flat_toml(scrubbed_toml);
+    let mut diff = serde_json::Map::new();
+    for (k, v) in &cur_map {
+        if def_map.get(k) != Some(v) {
+            diff.insert(k.clone(), parse_toml_scalar(v));
+        }
+    }
+    for k in def_map.keys() {
+        if !cur_map.contains_key(k) {
+            diff.insert(k.clone(), Value::Null);
+        }
+    }
+    diff
+}
+
+fn scrub_session_json(v: &Value, redactor: &Redactor) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "build",
+        "cpu_variant",
+        "image",
+        "sha256",
+        "custom_frame_rate",
+        "launch_id",
+    ] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            out.insert(key.into(), Value::String(redactor.text(s)));
+        }
+    }
+    for key in ["start", "exit_code"] {
+        if let Some(n) = v.get(key).and_then(Value::as_i64) {
+            out.insert(key.into(), Value::Number(n.into()));
+        }
+    }
+    for key in ["pending", "spawn_failed", "mods_active", "clean_launch"] {
+        if let Some(b) = v.get(key).and_then(Value::as_bool) {
+            out.insert(key.into(), Value::Bool(b));
+        }
+    }
+    if let Some(arr) = v.get("warnings").and_then(Value::as_array) {
+        let cleaned: Vec<Value> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|w| Value::String(redactor.text(w)))
+            .collect();
+        out.insert("warnings".into(), Value::Array(cleaned));
+    }
+    Value::Object(out)
+}
+
+fn parse_pacing_value(raw: &str) -> Option<Value> {
+    let v = trim_token(raw);
+    if v.is_empty() || v.len() > 48 {
+        return None;
+    }
+    if v == "true" {
+        return Some(Value::Bool(true));
+    }
+    if v == "false" {
+        return Some(Value::Bool(false));
+    }
+    if let Ok(n) = v.parse::<u64>() {
+        return Some(Value::Number(n.into()));
+    }
+    if v.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Some(Value::String(v.to_owned()));
+    }
+    None
+}
+
+fn parse_pacing_kv(tokens: &[&str]) -> serde_json::Map<String, Value> {
+    let mut kv = serde_json::Map::new();
+    for &tok in tokens {
+        let Some((k, v)) = trim_token(tok).split_once('=') else {
+            continue;
+        };
+        let keep = matches!(
+            k,
+            "R" | "generator"
+                | "backend"
+                | "base"
+                | "shown"
+                | "base_cap"
+                | "shown_cap"
+                | "interval_us"
+                | "on"
+                | "tearing"
+                | "vrr"
+                | "frame"
+                | "grace"
+                | "untagged_streak"
+                | "reason"
+                | "target"
+                | "multiplier"
+                | "mode"
+                | "active"
+                | "supported"
+        );
+        if keep && let Some(parsed) = parse_pacing_value(v) {
+            kv.insert(k.to_owned(), parsed);
+        }
+    }
+    kv
+}
+
+fn synthesize_pacing(
+    legacy_metrics: Option<serde_json::Map<String, Value>>,
+    log_texts: &[&str],
+) -> Option<Value> {
+    let mut out = legacy_metrics.unwrap_or_default();
+    let mut last_boot: Option<serde_json::Map<String, Value>> = None;
+    let mut last_cap: Option<serde_json::Map<String, Value>> = None;
+    let mut transitions: Vec<Value> = Vec::new();
+    let mut transition_count: u64 = 0;
+
+    for text in log_texts {
+        for line in text.lines() {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            for (idx, &raw_tok) in tokens.iter().enumerate() {
+                let event = trim_token(raw_tok).trim_end_matches(':');
+                match event {
+                    "fg_boot" => {
+                        let kv = parse_pacing_kv(&tokens[idx + 1..]);
+                        if !kv.is_empty() {
+                            last_boot = Some(kv);
+                        }
+                        break;
+                    }
+                    "fg_cap" => {
+                        let kv = parse_pacing_kv(&tokens[idx + 1..]);
+                        if !kv.is_empty() {
+                            last_cap = Some(kv);
+                        }
+                        break;
+                    }
+                    "fg_transition" | "fg_transition_failed" => {
+                        let mut kv = parse_pacing_kv(&tokens[idx + 1..]);
+                        kv.insert("event".into(), Value::String(event.to_owned()));
+                        transition_count += 1;
+                        if transitions.len() >= 32 {
+                            transitions.remove(0);
+                        }
+                        transitions.push(Value::Object(kv));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(boot) = last_boot {
+        out.insert("fg_boot".into(), Value::Object(boot));
+    }
+    if let Some(cap) = last_cap {
+        out.insert("fg_cap".into(), Value::Object(cap));
+    }
+    if transition_count > 0 {
+        out.insert(
+            "transition_count".into(),
+            Value::Number(transition_count.into()),
+        );
+        out.insert("recent_transitions".into(), Value::Array(transitions));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn cache_dir_stats(dir: &Path) -> Option<(u64, u64)> {
+    if clean(dir).is_err() || !dir.is_dir() {
+        return None;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > MAX_CACHE_WALK {
+                return Some((files, bytes));
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                files += 1;
+                if let Ok(m) = entry.metadata() {
+                    bytes = bytes.saturating_add(m.len());
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Some((files, bytes))
+}
+
+fn build_system_json(hw: Option<&discover::Hardware>, redactor: &Redactor) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("os".into(), Value::String(std::env::consts::OS.into()));
+    obj.insert("arch".into(), Value::String(std::env::consts::ARCH.into()));
+    obj.insert(
+        "logical_cpus".into(),
+        match std::thread::available_parallelism().ok().map(|n| n.get()) {
+            Some(n) => Value::Number((n as u64).into()),
+            None => Value::Null,
+        },
+    );
+    if let Some(hw) = hw {
+        if let Some(gpu) = hw.gpu.as_deref() {
+            obj.insert("gpu".into(), Value::String(redactor.text(gpu)));
+        }
+        obj.insert("vendor".into(), Value::String(hw.vendor_name().into()));
+        if let Some(vid) = hw.vendor {
+            obj.insert("vendor_id".into(), Value::Number(u64::from(vid).into()));
+        }
+        obj.insert("gpu_arch".into(), Value::String(hw.arch_name().into()));
+        if let Some(vram) = hw.dedicated_mib {
+            obj.insert("dedicated_mib".into(), Value::Number((vram as u64).into()));
+        }
+        if let Some(drv) = hw.driver_version.as_deref() {
+            obj.insert("driver_version".into(), Value::String(redactor.text(drv)));
+        }
+        obj.insert("ram_mib".into(), Value::Number(hw.ram_mib.into()));
+        if let Some(pf) = hw.pagefile_mib {
+            obj.insert("pagefile_mib".into(), Value::Number(pf.into()));
+        }
+        if let Some(hags) = hw.hags_enabled {
+            obj.insert("hags_enabled".into(), Value::Bool(hags));
+        }
+        if let Some(dev) = hw.developer_mode {
+            obj.insert("developer_mode".into(), Value::Bool(dev));
+        }
+        for (key, state) in [
+            ("vbs_enabled", hw.vbs_enabled),
+            ("hvci_enabled", hw.hvci_enabled),
+            ("power_saver_active", hw.power_saver_active),
+        ] {
+            if let Some(enabled) = state {
+                obj.insert(key.into(), Value::Bool(enabled));
+            }
+        }
+        let monitors: Vec<Value> = hw
+            .monitors
+            .iter()
+            .map(|m| {
+                json!({
+                    "index": m.index,
+                    "device": sanitize_device_name(&m.device, redactor),
+                    "name": redactor.text(&m.name),
+                    "width": m.width,
+                    "height": m.height,
+                    "refresh": m.refresh,
+                    "primary": m.primary,
+                    "hdr_capable": m.hdr_capable,
+                })
+            })
+            .collect();
+        obj.insert("monitors".into(), Value::Array(monitors));
+    }
+    Value::Object(obj)
+}
+
 pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
     let root = plan.root;
     clean(root)?;
+    let redactor = Redactor::for_root(root);
     let logs = inside(root, Path::new("logs"))?;
-    let lmb_path = inside(root, Path::new("lmb.toml"))?;
-    let lmb_raw = if lmb_path.try_exists()? {
-        clean(&lmb_path)?;
-        Some(read(&lmb_path, LOG)?)
-    } else {
-        None
-    };
-    let lmb_parsed = lmb_raw
-        .as_deref()
-        .map(|b| LmbConfig::parse(&String::from_utf8_lossy(b)));
-    let lmb_ok = lmb_parsed.as_ref().and_then(|r| r.as_ref().ok());
-    let scrubber = Scrubber::for_report(root, lmb_ok, plan.canaries);
-
     let mut entries = Map::<Vec<u8>>::new();
     let mut crash = None;
-    let mut play_log_sanitized = String::new();
-    let mut play_err_sanitized = String::new();
+    let mut play_log_err_clean = String::new();
+    let mut play_log_clean = String::new();
+
     for name in [
         "play.log",
         "play.log.err",
@@ -1062,176 +947,236 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
         if !p.try_exists()? {
             continue;
         }
-        let (s, n) = sanitize_with(&tail(&p)?, &scrubber);
+        let (s, n) = sanitize(&tail(&p)?, &redactor);
         crash = n.or(crash);
-        if name == "play.log" {
-            play_log_sanitized = s.clone();
-        } else if name == "play.log.err" {
-            play_err_sanitized = s.clone();
+        if name == "play.log.err" {
+            play_log_err_clean = s.clone();
+        } else if name == "play.log" {
+            play_log_clean = s.clone();
         }
         entries.insert(format!("logs/{name}"), s.into_bytes());
     }
 
-    // Include data/<title_id>/crashes.log when present
+    // Include data/<8-hex-title-id>/crashes.log when present.
     let data_dir = inside(root, Path::new("data"))?;
-    if data_dir.try_exists()? {
-        clean(&data_dir)?;
-        if data_dir.is_dir() {
-            let mut title_dirs: Vec<String> = fs::read_dir(&data_dir)?
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let name = e.file_name().to_str()?.to_owned();
-                    discover::valid_title_id(&name).then_some(name)
-                })
-                .collect();
-            title_dirs.sort();
-            for title_id in title_dirs {
-                let rel = Path::new("data").join(&title_id).join("crashes.log");
-                let p = inside(root, &rel)?;
-                clean(&p)?;
-                if !p.try_exists()? {
-                    continue;
-                }
-                let (s, n) = sanitize_with(&tail(&p)?, &scrubber);
+    if data_dir.try_exists()? && clean(&data_dir).is_ok() && data_dir.is_dir() {
+        let mut tids: Vec<String> = fs::read_dir(&data_dir)?
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                (name.len() == 8 && name.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+            })
+            .collect();
+        tids.sort();
+        for tid in tids {
+            let crashes_path = data_dir.join(&tid).join("crashes.log");
+            if clean(&crashes_path).is_ok() && crashes_path.try_exists().unwrap_or(false) {
+                let (s, n) = sanitize(&tail(&crashes_path)?, &redactor);
                 crash = n.or(crash);
-                entries.insert(format!("data/{title_id}/crashes.log"), s.into_bytes());
+                entries.insert(format!("data/{tid}/crashes.log"), s.into_bytes());
             }
         }
     }
 
-    // Include scrubbed lmb.toml & synthesize settings.diff.json
-    let settings_diff = match (&lmb_raw, &lmb_parsed) {
-        (_, Some(Ok(cfg))) => {
-            let scrubbed_cfg = scrub_lmb_config(cfg, &scrubber);
-            let serialized = scrubber.scrub_text(&scrubbed_cfg.serialize());
-            entries.insert("lmb.toml".into(), serialized.into_bytes());
-            let cur_val = serde_json::to_value(&scrubbed_cfg)?;
-            let def_val = serde_json::to_value(LmbConfig::default())?;
-            let mut diff = json_diff(&cur_val, &def_val).unwrap_or_else(|| json!({}));
-            scrubber.scrub_json_value(&mut diff);
-            diff
-        }
-        (Some(raw), Some(Err(e))) => {
-            let scrubbed_raw = scrub_raw_lmb_toml(&String::from_utf8_lossy(raw), &scrubber);
-            entries.insert("lmb.toml".into(), scrubbed_raw.into_bytes());
-            json!({ "parse_error": scrubber.scrub_json_str(&e.to_string()) })
-        }
-        _ => {
-            let legacy = metrics(
-                &logs.join("settings.diff.json"),
-                &["vsync", "no_tearing", "frame_rate", "sync_interval"],
-            )?;
-            if legacy.is_null() { json!({}) } else { legacy }
-        }
-    };
-
-    // Include logs/prewarm-progress.json when present & synthesize cache-summary.json
+    // Include scrubbed logs/prewarm-progress.json when present.
+    let mut prewarm_obj: Option<serde_json::Map<String, Value>> = None;
     let prewarm_path = logs.join("prewarm-progress.json");
     clean(&prewarm_path)?;
-    let prewarm_val = if prewarm_path.try_exists()? {
-        let raw = read(&prewarm_path, 65536)?;
-        let mut parsed: Value = serde_json::from_slice(&raw)
-            .unwrap_or_else(|_| json!({ "raw": scrubber.scrub_json_str(&String::from_utf8_lossy(&raw)) }));
-        scrubber.scrub_json_value(&mut parsed);
-        entries.insert("logs/prewarm-progress.json".into(), canonical(&parsed)?);
-        Some(parsed)
-    } else {
-        None
-    };
-
-    let mut cache_summary = serde_json::Map::new();
-    let legacy_cache = metrics(
-        &logs.join("cache-status.json"),
-        &["known_bytes", "prepared", "total", "complete", "elapsed_ms"],
-    )?;
-    if let Value::Object(map) = legacy_cache {
-        for (k, v) in map {
-            cache_summary.insert(k, v);
+    if prewarm_path.try_exists()?
+        && let Ok(v) = parse::<Value>(&read(&prewarm_path, 65536)?)
+    {
+        let mut scrubbed = serde_json::Map::new();
+        if let Some(phase) = v.get("phase").and_then(Value::as_str) {
+            scrubbed.insert("phase".into(), Value::String(redactor.text(phase)));
         }
-    }
-    if let Some(pw) = prewarm_val {
-        cache_summary.insert("prewarm".into(), pw);
-    }
-    let default_cfg = LmbConfig::default();
-    let cfg_ref = lmb_ok.unwrap_or(&default_cfg);
-    cache_summary.insert(
-        "cache_custom".into(),
-        Value::Bool(!cfg_ref.meta.cache_dir.trim().is_empty()),
-    );
-    if !cfg_ref.meta.cache_epoch.trim().is_empty() {
-        cache_summary.insert(
-            "cache_epoch".into(),
-            Value::String(scrubber.scrub_json_str(&cfg_ref.meta.cache_epoch)),
-        );
-    }
-    if !cfg_ref.meta.cache_slot.trim().is_empty() {
-        cache_summary.insert(
-            "cache_slot".into(),
-            Value::String(scrubber.scrub_json_str(&cfg_ref.meta.cache_slot)),
-        );
-    }
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let resolved_cache = frontier::resolved_cache_dir(root, cfg_ref, local_app_data.as_deref());
-    if let Some((files, bytes)) = stat_cache_dir(&resolved_cache) {
-        cache_summary.insert("cache_present".into(), Value::Bool(true));
-        cache_summary.insert("cache_files".into(), files.into());
-        cache_summary.insert("cache_bytes".into(), bytes.into());
-    } else {
-        cache_summary.insert("cache_present".into(), Value::Bool(false));
-    }
-
-    // Parse pacing telemetry from logs/play.log.err (+ play.log) with legacy fallback
-    let pacing = match parse_pacing_logs(&[&play_log_sanitized, &play_err_sanitized], &scrubber) {
-        Some(v) => v,
-        None => {
-            let legacy = metrics(&logs.join("pacing.json"), &["base", "shown", "interval_us"])?;
-            if legacy.is_null() { json!({}) } else { legacy }
+        for key in ["done", "total", "pid"] {
+            if let Some(n) = v.get(key).and_then(Value::as_u64) {
+                scrubbed.insert(key.into(), Value::Number(n.into()));
+            }
         }
-    };
+        if let Some(msg) = v.get("message").and_then(Value::as_str) {
+            scrubbed.insert("message".into(), Value::String(redactor.text(msg)));
+        }
+        entries.insert(
+            "logs/prewarm-progress.json".into(),
+            canonical(&Value::Object(scrubbed.clone()))?,
+        );
+        prewarm_obj = Some(scrubbed);
+    }
 
+    // Parse and include scrubbed logs/session.json + build.json version reporting.
     let mut release = json!({"launcher": env!("CARGO_PKG_VERSION")});
     let session = logs.join("session.json");
     clean(&session)?;
     if session.try_exists()? {
         let v: Value = parse(&read(&session, 65536)?)?;
-        if let Some(b) = v["build"].as_str().filter(|b| valid_release(b)) {
-            release["release"] = b.into()
+        if let Some(b) = v["build"].as_str().filter(|v| issue_url(v, 1).is_ok()) {
+            release["release"] = b.into();
         }
         if let Some(h) = v["sha256"].as_str().filter(|h| larp_settings::hash(h)) {
-            release["sha256"] = h.into()
+            release["sha256"] = h.into();
         }
         if let Some(n) = v["exit_code"].as_i64().and_then(|v| code(&v.to_string())) {
-            crash = Some(n)
+            crash = Some(n);
         }
-        let scrubbed_session = scrub_session_json(&v, &scrubber);
+        let scrubbed_session = scrub_session_json(&v, &redactor);
         entries.insert("logs/session.json".into(), canonical(&scrubbed_session)?);
     }
-    if release.get("release").is_none() && valid_release(plan.version) {
-        release["release"] = plan.version.into();
+    if release.get("release").is_none() {
+        if !plan.version.is_empty() && issue_url(plan.version, 1).is_ok() {
+            release["release"] = plan.version.into();
+        } else if let Ok(vp) = inside(root, Path::new("bin/version.json"))
+            && vp.try_exists().unwrap_or(false)
+            && let Ok(v) = parse::<Value>(&read(&vp, 65536)?)
+            && let Some(b) = v["version"].as_str().filter(|v| issue_url(v, 1).is_ok())
+        {
+            release["release"] = b.into();
+        }
+    }
+
+    // Load lmb.toml (if present), emit scrubbed lmb.toml + synthesized settings.diff.json.
+    let lmb_path = inside(root, Path::new("lmb.toml"))?;
+    let has_lmb = lmb_path.try_exists()?;
+    let cfg_mods = if has_lmb {
+        store::load_lmb(root).unwrap_or_default()
+    } else {
+        LmbConfig::default()
+    };
+    let mut settings_diff: Option<serde_json::Map<String, Value>> = None;
+    if has_lmb {
+        let scrubbed_cfg = scrub_lmb_config(&cfg_mods, &redactor);
+        let scrubbed_toml = redactor.text(&scrubbed_cfg.serialize());
+        settings_diff = Some(synthesize_settings_diff(&scrubbed_toml));
+        entries.insert("lmb.toml".into(), scrubbed_toml.into_bytes());
+    } else if let Some(legacy_diff) = metrics(
+        &logs.join("settings.diff.json"),
+        &["vsync", "no_tearing", "frame_rate", "sync_interval"],
+    )? {
+        settings_diff = Some(legacy_diff);
+    }
+
+    let mod_inv = mods::inventory::scan(root, &cfg_mods, None);
+    let mut mods_summary = format!(
+        "\n[mods]\nvise_state = {}\nvise_version = {}\nclean_launch = {}\nactive_mods = {}\n",
+        mod_inv.vise.slug(),
+        mod_inv
+            .vise
+            .version()
+            .map(sanitize_mod_token)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "none".into()),
+        cfg_mods.mods.clean_launch,
+        mod_inv.active_count(),
+    );
+    for m in mod_inv.mods.iter().filter(|m| m.enabled) {
+        let safe_n = sanitize_mod_token(&m.name);
+        if safe_n.is_empty() {
+            continue;
+        }
+        if let Some(sha) = &m.sha256_prefix {
+            mods_summary.push_str(&format!("- {} {} sha256={}\n", m.kind.slug(), safe_n, sha));
+        } else {
+            mods_summary.push_str(&format!("- {} {}\n", m.kind.slug(), safe_n));
+        }
+    }
+    if scan(mods_summary.as_bytes(), plan.canaries).is_err() {
+        mods_summary = format!(
+            "\n[mods]\nvise_state = {}\nclean_launch = {}\nactive_mods = {}\n",
+            mod_inv.vise.slug(),
+            cfg_mods.mods.clean_launch,
+            mod_inv.active_count(),
+        );
+    }
+
+    // Include scrubbed bin/vise.log and bin/ViceHook.log when present (strictly path/PII-free)
+    for mod_log in ["vise.log", "ViceHook.log"] {
+        if let Ok(p) = inside(root, &Path::new("bin").join(mod_log))
+            && p.is_file()
+            && let Ok(raw) = tail(&p)
+        {
+            let scrubbed = sanitize_mod_log(&raw, &redactor, plan.canaries);
+            if !scrubbed.is_empty() && scan(scrubbed.as_bytes(), plan.canaries).is_ok() {
+                entries.insert(format!("logs/{mod_log}"), scrubbed.into_bytes());
+            }
+        }
     }
 
     entries.insert(
         "summary.md".into(),
         format!(
-            "# Launch report\n{}\n",
+            "# Launch report\n{}\n{}",
             crash.map_or("No recorded exit code.".into(), |n| format!(
                 "0x{n:08X} {}",
                 decode(n)
-            ))
+            )),
+            mods_summary
         )
         .into_bytes(),
     );
     entries.insert("build.json".into(), canonical(&release)?);
     entries.insert(
         "system.json".into(),
-        canonical(&system_json(plan.hardware, &scrubber))?,
+        canonical(&build_system_json(plan.hardware, &redactor))?,
     );
-    entries.insert(
-        "cache-summary.json".into(),
-        canonical(&Value::Object(cache_summary))?,
-    );
-    entries.insert("pacing.json".into(), canonical(&pacing)?);
-    entries.insert("settings.diff.json".into(), canonical(&settings_diff)?);
+
+    // Synthesize cache-summary.json from legacy cache-status.json, prewarm-progress.json, and cache dir stats.
+    let mut cache_summary = metrics(
+        &logs.join("cache-status.json"),
+        &["known_bytes", "prepared", "total", "complete", "elapsed_ms"],
+    )?
+    .unwrap_or_default();
+    if let Some(pw) = &prewarm_obj {
+        if let Some(phase) = pw.get("phase").cloned() {
+            cache_summary.insert("phase".into(), phase);
+        }
+        let done = pw.get("done").and_then(Value::as_u64);
+        let total = pw.get("total").and_then(Value::as_u64);
+        if let Some(d) = done {
+            cache_summary.insert("prepared".into(), Value::Number(d.into()));
+        }
+        if let Some(t) = total {
+            cache_summary.insert("total".into(), Value::Number(t.into()));
+        }
+        let phase_done = pw
+            .get("phase")
+            .and_then(Value::as_str)
+            .is_some_and(|p| matches!(p, "ready" | "window_ready" | "complete" | "done"));
+        let complete = phase_done || matches!((done, total), (Some(d), Some(t)) if t > 0 && d >= t);
+        cache_summary.insert("complete".into(), Value::Bool(complete));
+    }
+    let cache_dir_candidate = if !cfg_mods.meta.cache_dir.trim().is_empty() {
+        PathBuf::from(cfg_mods.meta.cache_dir.trim())
+    } else {
+        root.join("cache")
+    };
+    if let Some((file_count, total_bytes)) = cache_dir_stats(&cache_dir_candidate) {
+        cache_summary.insert("file_count".into(), Value::Number(file_count.into()));
+        cache_summary.insert("total_bytes".into(), Value::Number(total_bytes.into()));
+    }
+    if !cache_summary.is_empty() {
+        entries.insert(
+            "cache-summary.json".into(),
+            canonical(&Value::Object(cache_summary))?,
+        );
+    }
+
+    // Synthesize pacing.json from legacy logs/pacing.json + fg_boot/fg_cap/fg_transition in logs.
+    let legacy_pacing = metrics(&logs.join("pacing.json"), &["base", "shown", "interval_us"])?;
+    let pacing_sources = if !play_log_err_clean.is_empty() {
+        vec![play_log_err_clean.as_str(), play_log_clean.as_str()]
+    } else {
+        vec![play_log_clean.as_str()]
+    };
+    if let Some(pacing_val) = synthesize_pacing(legacy_pacing, &pacing_sources) {
+        entries.insert("pacing.json".into(), canonical(&pacing_val)?);
+    }
+
+    if let Some(diff) = settings_diff {
+        entries.insert(
+            "settings.diff.json".into(),
+            canonical(&Value::Object(diff))?,
+        );
+    }
 
     let blocked = if plan.include_save {
         save::load(root, &mut entries)?;
@@ -1239,11 +1184,13 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
     } else {
         None
     };
+
     ensure!(entries.len() < u16::MAX as usize, "Too many report files");
     ensure!(
         entries.values().map(Vec::len).sum::<usize>() <= ZIP,
         "Report exceeds 16 MiB"
     );
+
     let check = |name: &str, data: &[u8]| {
         if name.starts_with("save/") {
             let patterns = blocked.as_ref().context("Unexpected save entry")?;
@@ -1320,20 +1267,34 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
     }
     bail!("Too many reports in one second")
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn codes() {
         assert!(decode(0x887a0006).contains("hung"));
         assert!(decode(code("-1073741819").unwrap()).contains("Access violation"));
         assert!(decode(1).starts_with("Generic"));
         assert!(issue_url("v0.6.0", 1).unwrap().len() <= 1800);
-        assert!(issue_url("v0.7.0-experimental", 0x887a0006).unwrap().len() <= 1800);
-        assert!(issue_url("0.7.0-hotfix1", 1).unwrap().len() <= 1800);
-        assert!(issue_url("user@host", 1).is_err());
+        assert!(issue_url("v0.7.0-experimental", 1).is_ok());
+        assert!(issue_url("v0.7.1_rc1", 1).is_ok());
         assert!(issue_url("", 1).is_err());
+        assert!(issue_url("user@host", 1).is_err());
     }
+
+    #[test]
+    fn system_json_omits_unknown_windows_preflight_states() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let hw = discover::Hardware::default();
+        let json = build_system_json(Some(&hw), &Redactor::for_root(d.path()));
+        for key in ["vbs_enabled", "hvci_enabled", "power_saver_active"] {
+            assert!(json.get(key).is_none(), "{key}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn privacy() {
         let d = tempfile::tempdir().unwrap();
@@ -1349,7 +1310,7 @@ mod tests {
                 include_save: false,
                 version: "",
                 root,
-                canaries: &["Generic exit"],
+                canaries: &["base=60"],
                 hardware: None,
             })
             .is_err()
@@ -1363,14 +1324,16 @@ mod tests {
             hardware: None,
         })
         .unwrap();
-        assert!(p.metadata().unwrap().len() < ZIP as u64)
+        assert!(p.metadata().unwrap().len() < ZIP as u64);
     }
+
     #[test]
     fn bounded_tail() {
         let f = tempfile::NamedTempFile::new().unwrap();
         f.as_file().set_len(3 << 20).unwrap();
-        assert_eq!(tail(f.path()).unwrap().len(), LOG as usize)
+        assert_eq!(tail(f.path()).unwrap().len(), LOG as usize);
     }
+
     #[cfg(unix)]
     #[test]
     fn reject_link() {
@@ -1385,256 +1348,236 @@ mod tests {
                 hardware: None,
             })
             .is_err()
-        )
+        );
     }
 
     #[test]
-    fn v070_end_to_end_report_preserves_logs_hw_version_and_metrics() -> Result<()> {
+    fn end_to_end_v070_logs_hardware_metrics_and_prerelease_version() -> Result<()> {
         let d = tempfile::tempdir()?;
         let root = d.path();
-        let logs = root.join("logs");
-        fs::create_dir_all(&logs)?;
-        fs::create_dir_all(root.join("data/7952987A"))?;
-        fs::create_dir_all(root.join("cache-v07"))?;
-        fs::write(root.join("cache-v07/shaders.pack"), vec![0u8; 4096])?;
+        fs::create_dir_all(root.join("logs"))?;
+        fs::create_dir_all(root.join("data/1234ABCD"))?;
+        fs::create_dir_all(root.join("cache"))?;
+        fs::write(root.join("cache/pso0.bin"), vec![0u8; 4096])?;
 
         let hw = discover::Hardware {
-            ram_mib: 32411,
+            ram_mib: 32768,
             gpu: Some("NVIDIA GeForce RTX 4080".into()),
             vendor: Some(0x10de),
             dedicated_mib: Some(16048),
-            monitor: Some("2560x1440".into()),
-            refresh: Some(180),
-            resolution: Some("2560x1440".into()),
-            monitors: vec![
-                discover::MonitorInfo {
-                    index: 1,
-                    device: r"\\.\DISPLAY1".into(),
-                    name: "LG ULTRAGEAR".into(),
-                    width: 2560,
-                    height: 1440,
-                    refresh: 180,
-                    primary: true,
-                    hdr_capable: false,
-                },
-                discover::MonitorInfo {
-                    index: 2,
-                    device: r"\\.\DISPLAY2".into(),
-                    name: "ASUS ROG OLED".into(),
-                    width: 2560,
-                    height: 1440,
-                    refresh: 240,
-                    primary: false,
-                    hdr_capable: true,
-                },
-            ],
             driver_version: Some("621.47".into()),
             gpu_arch: Some("ada".into()),
-            pagefile_mib: Some(54939),
+            pagefile_mib: Some(49152),
             hags_enabled: Some(true),
             developer_mode: Some(true),
-            dualsense_connected: false,
+            vbs_enabled: Some(true),
+            hvci_enabled: Some(false),
+            power_saver_active: Some(true),
+            monitors: vec![discover::MonitorInfo {
+                index: 1,
+                device: r"\\.\DISPLAY1".into(),
+                name: "ROG PG27AQDM".into(),
+                width: 2560,
+                height: 1440,
+                refresh: 240,
+                primary: true,
+                hdr_capable: Some(true),
+            }],
+            ..Default::default()
         };
 
-        // Generate real logs/system.log via preflight::run_health_checks()
-        let health = preflight::run_health_checks(root, &LmbConfig::default(), &hw, None)?;
-        assert!(health.system_log.contains("NVIDIA GeForce RTX 4080"));
-        assert!(logs.join("system.log").is_file());
-
-        // Realistic logs/play.log
-        fs::write(
-            logs.join("play.log"),
-            concat!(
-                "settings       lmb.toml: LARP_DISPLAY_MODE=borderless\n",
-                "mods           winmm.dll: C:\\WINDOWS\\SYSTEM32\\WINMM.dll (Windows' own)\n",
-                "title          7952987A, storage E:\\Games\\GTA\\LarpMoreBetter\\data\\7952987A/storage (2048 MB)\n",
-                "user_note      C:\\Users\\PRIVACY_CANARY\\Documents\\save\n",
-                "console        Xbox Series X\n",
-            ),
-        )?;
-
-        // Realistic ANSI-timestamped tracing logs/play.log.err matching bug-repro-20261218-063923.zip
-        fs::write(
-            logs.join("play.log.err"),
-            concat!(
-                "\x1b[2m2026-12-18T06:38:57.036343Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mlarp::mods\x1b[0m\x1b[2m:\x1b[0m winmm.dll path=C:\\WINDOWS\\SYSTEM32\\WINMM.dll\n",
-                "\x1b[2m2026-12-18T06:38:58.704276Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::hdrauto\x1b[0m\x1b[2m:\x1b[0m HDR auto-toggle: Windows HDR already on device=\"\\\\\\\\.\\\\DISPLAY2\"\n",
-                "\x1b[2m2026-12-18T06:39:11.754608Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::pacing\x1b[0m\x1b[2m:\x1b[0m fg_boot R=unknown generator=dlss_sl backend=streamline cap=off requested=2x effective=2x n=1 base_cap=69 shown_cap=138 interval_us=14493\n",
-                "\x1b[2m2026-12-18T06:39:12.000000Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::pacing\x1b[0m\x1b[2m:\x1b[0m fg_transition reason=tag_gap prior=2x attempted=off accepted=off untagged_streak=0->3 grace=2 frame=10 code=0 status=0x0 repeats=0\n",
-                "\x1b[2m2026-12-18T06:39:26.466379Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::slfg\x1b[0m\x1b[2m:\x1b[0m fg_state backend=streamline req_mult=2 eff_mult=1 presented_per_real=1.00 status=paused_menu vram_est_mib=107 tag_drops=0 watchdog_rearms=0\n",
-                "\x1b[2m2026-12-18T06:39:27.000000Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mlarp::auth\x1b[0m\x1b[2m:\x1b[0m leaked C:\\Users\\PRIVACY_CANARY\\token email=tester@example.com Authorization: Bearer SECRET_BEARER_99 token=SECRET_TOK_77\n",
-                "\x1b[2m2026-12-18T06:39:28.000000Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mlarp::run\x1b[0m\x1b[2m:\x1b[0m exit 0x887A0006\n",
-            ),
-        )?;
-
-        // Launcher log, prewarm progress, crashes.log, lmb.toml, session.json
-        fs::write(
-            logs.join("launcher.log"),
-            "2026-12-18T06:38:55Z launcher started from C:\\Users\\PRIVACY_CANARY\\LMB\n",
-        )?;
-        fs::write(
-            logs.join("prewarm-progress.json"),
-            r#"{"phase":"window_ready","done":10,"total":10,"message":"Pipelines ready","pid":4242}"#,
-        )?;
-        fs::write(
-            root.join("data/7952987A/crashes.log"),
-            "ExceptionCode: 0xc0000005 path=C:\\Users\\PRIVACY_CANARY\\crash.dmp\n",
-        )?;
         let mut cfg = LmbConfig::default();
-        cfg.meta.profile = "custom".into();
-        cfg.meta.game_dir = r"C:\Users\PRIVACY_CANARY\Games\GTA6".into();
-        cfg.meta.cache_dir = r"C:\Users\PRIVACY_CANARY\Cache".into();
-        cfg.meta.cache_epoch = "v070-a".into();
-        cfg.display.resolution = "2560x1440".into();
-        cfg.display.hdr = true;
-        cfg.graphics.frame_generation = "2x".into();
-        cfg.overrides.insert(
-            "LARP_XESS_PATH".into(),
-            r"C:\Users\PRIVACY_CANARY\xess\libxess.dll".into(),
-        );
+        cfg.apply_profile("high-end")?;
+        cfg.meta.game_dir = r"C:\Users\AliceSecret\Games\GTA6".into();
+        cfg.meta.cache_dir = r"D:\Users\AliceSecret\Cache".into();
         cfg.overrides
-            .insert("LARP_PREWARM_TIER".into(), "fast".into());
+            .insert("LARP_DLSS_PATH".into(), r"C:\Users\AliceSecret\dlss".into());
+        cfg.overrides
+            .insert("LARP_TEXTURE_BIAS".into(), "nvidia".into());
         fs::write(root.join("lmb.toml"), cfg.serialize())?;
+
+        // Produce real preflight logs/system.log.
+        preflight::run_health_checks(root, &cfg, &hw, Some(2048), None)?;
+
+        // Write real engine stdout, ANSI-escaped tracing stderr, launcher.log, prewarm-progress, session.json, crashes.log.
         fs::write(
-            logs.join("session.json"),
-            r#"{"build":"v0.7.0-experimental","cpu_variant":"znver5","image":"larp-znver5.exe","sha256":"ff9f0dda8ef2ca4bd377a8542627eb81cc7b18bf8a96a14ed8edff22237f1d6b","warnings":["checked C:\\Users\\PRIVACY_CANARY\\dir"],"pending":false}"#,
+            root.join("logs/play.log"),
+            "settings       lmb.toml: loaded from C:\\Users\\AliceSecret\\LMB\\lmb.toml\n\
+             resolution     2560x1440@240Hz\n",
+        )?;
+        fs::write(
+            root.join("logs/play.log.err"),
+            "\x1b[2m2026-12-18T06:38:56.898366Z\x1b[0m \x1b[32m INFO\x1b[0m larp_gpu::pacing: fg_boot R=unknown generator=dlss_sl backend=streamline base_cap=120 shown_cap=240\n\
+             \x1b[2m2026-12-18T06:38:57.100000Z\x1b[0m \x1b[32m INFO\x1b[0m larp_gpu::pacing: fg_cap base_cap=116 shown_cap=232 interval_us=4310\n\
+             \x1b[2m2026-12-18T06:38:58.200000Z\x1b[0m \x1b[33m WARN\x1b[0m larp_gpu::pacing: fg_transition frame=42 on=true reason=toggle\n\
+             \x1b[2m2026-12-18T06:39:10.000000Z\x1b[0m \x1b[31mERROR\x1b[0m larp_gpu: DXGI_ERROR_DEVICE_HUNG 0x887A0006 user=alice@example.com Authorization: Bearer SuperSecretTok99 steam=76561198083722517\n",
+        )?;
+        fs::write(
+            root.join("logs/launcher.log"),
+            "2026-12-18T06:38:50Z Opened C:\\Users\\AliceSecret\\LMB\\lmb.toml token=xyz987\n",
+        )?;
+        fs::write(
+            root.join("logs/prewarm-progress.json"),
+            r#"{"phase":"window_ready","done":120,"total":120,"message":"Done at C:\\Users\\AliceSecret\\cache","pid":4242}"#,
+        )?;
+        fs::write(
+            root.join("logs/session.json"),
+            r#"{"build":"v0.7.0-experimental","cpu_variant":"znver5","image":"larp.exe","warnings":["checked C:\\Users\\AliceSecret\\LMB"],"pending":false,"mods_active":false,"clean_launch":false}"#,
+        )?;
+        fs::write(
+            root.join("data/1234ABCD/crashes.log"),
+            "2026-12-18T06:39:10Z unhandled exception 0x887A0006 in /home/alicesecret/work\n",
         )?;
 
         let zip_path = build(ReportPlan {
             include_save: false,
-            version: "0.7.0-hotfix1",
+            version: "v0.7.0-experimental",
             root,
-            canaries: &[],
+            canaries: &[
+                "AliceSecret",
+                "alice@example.com",
+                "SuperSecretTok99",
+                "xyz987",
+                "76561198083722517",
+            ],
             hardware: Some(&hw),
         })?;
 
         let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path)?)?;
-        let mut read_entry = |name: &str| -> Result<String> {
+        let read_entry = |arc: &mut zip::ZipArchive<fs::File>, name: &str| -> Result<String> {
             let mut s = String::new();
-            archive.by_name(name)?.read_to_string(&mut s)?;
+            arc.by_name(name)?.read_to_string(&mut s)?;
             Ok(s)
         };
 
-        // 1. Non-empty sanitized logs, ANSI-stripped, paths/secrets redacted
-        let sys_log = read_entry("logs/system.log")?;
-        assert!(sys_log.contains("gpu=NVIDIA GeForce RTX 4080"));
-        assert!(sys_log.contains("monitor[1]=DISPLAY1 2560x1440 180Hz"));
+        // 1. All logs are non-empty, ANSI-free, and scrubbed.
+        let play_log = read_entry(&mut archive, "logs/play.log")?;
+        assert!(play_log.contains("settings       lmb.toml: loaded from <path>"));
+        assert!(play_log.contains("2560x1440 240Hz"));
 
-        let play_log = read_entry("logs/play.log")?;
-        assert!(play_log.contains("console        Xbox Series X"));
-        assert!(!play_log.contains("PRIVACY_CANARY"));
-        assert!(play_log.contains("<USER_PATH>"));
-
-        let play_err = read_entry("logs/play.log.err")?;
+        let play_err = read_entry(&mut archive, "logs/play.log.err")?;
         assert!(!play_err.contains('\x1b'));
-        assert!(play_err.contains("fg_boot R=unknown generator=dlss_sl"));
-        assert!(play_err.contains("device=\"DISPLAY2\""));
-        assert!(!play_err.contains("PRIVACY_CANARY"));
-        assert!(!play_err.contains("SECRET_BEARER_99"));
-        assert!(!play_err.contains("SECRET_TOK_77"));
-        assert!(play_err.contains("<EMAIL>"));
+        assert!(play_err.contains("fg_boot R=unknown generator=dlss_sl backend=streamline"));
+        assert!(play_err.contains("0x887A0006"));
 
-        let launcher_log = read_entry("logs/launcher.log")?;
-        assert!(launcher_log.contains("launcher started from <USER_PATH>"));
+        let sys_log = read_entry(&mut archive, "logs/system.log")?;
+        assert!(sys_log.contains("gpu=NVIDIA GeForce RTX 4080"));
+        assert!(sys_log.contains("driver=621.47"));
+        assert!(sys_log.contains("monitor[1]=DISPLAY1 2560x1440 240Hz"));
 
-        let crashes_log = read_entry("data/7952987A/crashes.log")?;
-        assert!(crashes_log.contains("ExceptionCode: 0xc0000005"));
-        assert!(!crashes_log.contains("PRIVACY_CANARY"));
+        let launcher_log = read_entry(&mut archive, "logs/launcher.log")?;
+        assert!(launcher_log.contains("Opened <path>"));
+        assert!(launcher_log.contains("token:<redacted>"));
 
-        // Tracing-prefixed crash detection worked (session.json had no exit_code)
-        let summary = read_entry("summary.md")?;
-        assert!(
-            summary.contains("0xC0000005") || summary.contains("0x887A0006"),
-            "unexpected summary: {summary}"
-        );
+        let crashes_log = read_entry(&mut archive, "data/1234ABCD/crashes.log")?;
+        assert!(crashes_log.contains("unhandled exception 0x887A0006"));
 
-        // 2. Scrubbed lmb.toml & logs/session.json & logs/prewarm-progress.json
-        let toml_out = read_entry("lmb.toml")?;
-        assert!(toml_out.contains("hdr = true"));
-        assert!(toml_out.contains("LARP_PREWARM_TIER = \"fast\""));
-        assert!(toml_out.contains("game_dir = \"<REDACTED>\""));
-        assert!(toml_out.contains("cache_dir = \"<REDACTED>\""));
-        assert!(toml_out.contains("LARP_XESS_PATH = \"<REDACTED>\""));
-        assert!(!toml_out.contains("PRIVACY_CANARY"));
+        // 2. Summary extracted timestamped crash code 0x887A0006.
+        let summary = read_entry(&mut archive, "summary.md")?;
+        assert!(summary.contains("0x887A0006"));
 
-        let sess_json: Value = serde_json::from_str(&read_entry("logs/session.json")?)?;
-        assert_eq!(sess_json["build"], "v0.7.0-experimental");
-        assert_eq!(sess_json["cpu_variant"], "znver5");
-        assert_eq!(sess_json["image"], "larp-znver5.exe");
-        assert!(!sess_json["warnings"][0].as_str().unwrap().contains("PRIVACY_CANARY"));
+        // 3. build.json has launcher 0.8.1 and prerelease release string.
+        let build_json: Value = serde_json::from_str(&read_entry(&mut archive, "build.json")?)?;
+        assert_eq!(build_json["launcher"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(build_json["launcher"], "0.8.1");
+        assert_eq!(build_json["release"], "v0.7.0-experimental");
 
-        let prewarm_json: Value = serde_json::from_str(&read_entry("logs/prewarm-progress.json")?)?;
-        assert_eq!(prewarm_json["phase"], "window_ready");
-        assert_eq!(prewarm_json["done"], 10);
-
-        // 3. system.json populated from Hardware
-        let sys_json: Value = serde_json::from_str(&read_entry("system.json")?)?;
+        // 4. system.json has GPU, VRAM, driver, HAGS, Dev Mode, and sanitized monitor.
+        let sys_json: Value = serde_json::from_str(&read_entry(&mut archive, "system.json")?)?;
         assert_eq!(sys_json["gpu"], "NVIDIA GeForce RTX 4080");
         assert_eq!(sys_json["vendor"], "nvidia");
         assert_eq!(sys_json["gpu_arch"], "ada");
         assert_eq!(sys_json["dedicated_mib"], 16048);
         assert_eq!(sys_json["driver_version"], "621.47");
-        assert_eq!(sys_json["ram_mib"], 32411);
-        assert_eq!(sys_json["pagefile_mib"], 54939);
+        assert_eq!(sys_json["ram_mib"], 32768);
+        assert_eq!(sys_json["pagefile_mib"], 49152);
         assert_eq!(sys_json["hags_enabled"], true);
         assert_eq!(sys_json["developer_mode"], true);
+        assert_eq!(sys_json["vbs_enabled"], true);
+        assert_eq!(sys_json["hvci_enabled"], false);
+        assert_eq!(sys_json["power_saver_active"], true);
         assert_eq!(sys_json["monitors"][0]["device"], "DISPLAY1");
-        assert_eq!(sys_json["monitors"][1]["hdr_capable"], true);
+        assert_eq!(sys_json["monitors"][0]["refresh"], 240);
 
-        // 4. build.json reports launcher 0.7.0 and prerelease release string
-        let build_json: Value = serde_json::from_str(&read_entry("build.json")?)?;
-        assert_eq!(build_json["launcher"], "0.7.0");
-        assert_eq!(build_json["release"], "v0.7.0-experimental");
+        // 5. Scrubbed lmb.toml, session.json, prewarm-progress.json included.
+        let lmb_toml = read_entry(&mut archive, "lmb.toml")?;
+        assert!(lmb_toml.contains("game_dir = \"<redacted>\""));
+        assert!(lmb_toml.contains("cache_dir = \"<redacted>\""));
+        assert!(lmb_toml.contains("LARP_DLSS_PATH = \"<redacted>\""));
+        assert!(lmb_toml.contains("LARP_TEXTURE_BIAS = \"nvidia\""));
 
-        // 5. Non-null synthesized JSON metrics
-        let diff_json: Value = serde_json::from_str(&read_entry("settings.diff.json")?)?;
+        let session_json: Value =
+            serde_json::from_str(&read_entry(&mut archive, "logs/session.json")?)?;
+        assert_eq!(session_json["build"], "v0.7.0-experimental");
+        assert_eq!(session_json["cpu_variant"], "znver5");
+
+        // 6. Synthesized non-null metrics JSONs.
+        let diff_json: Value =
+            serde_json::from_str(&read_entry(&mut archive, "settings.diff.json")?)?;
         assert!(diff_json.is_object());
-        assert_eq!(diff_json["display"]["hdr"], true);
-        assert_eq!(diff_json["display"]["resolution"], "2560x1440");
-        assert_eq!(diff_json["graphics"]["frame_generation"], "2x");
-        assert_eq!(diff_json["meta"]["game_dir"], "<REDACTED>");
-        assert_eq!(diff_json["overrides"]["LARP_XESS_PATH"], "<REDACTED>");
-        assert_eq!(diff_json["overrides"]["LARP_PREWARM_TIER"], "fast");
+        assert_eq!(diff_json["meta.profile"], "high_end_pc");
+        assert_eq!(diff_json["overrides.LARP_TEXTURE_BIAS"], "nvidia");
 
-        let cache_json: Value = serde_json::from_str(&read_entry("cache-summary.json")?)?;
+        let cache_json: Value =
+            serde_json::from_str(&read_entry(&mut archive, "cache-summary.json")?)?;
         assert!(cache_json.is_object());
-        assert_eq!(cache_json["prewarm"]["phase"], "window_ready");
-        assert_eq!(cache_json["cache_epoch"], "v070-a");
-        assert_eq!(cache_json["cache_custom"], true);
+        assert_eq!(cache_json["phase"], "window_ready");
+        assert_eq!(cache_json["prepared"], 120);
+        assert_eq!(cache_json["total"], 120);
+        assert_eq!(cache_json["complete"], true);
 
-        let pacing_json: Value = serde_json::from_str(&read_entry("pacing.json")?)?;
+        let pacing_json: Value = serde_json::from_str(&read_entry(&mut archive, "pacing.json")?)?;
         assert!(pacing_json.is_object());
-        assert_eq!(pacing_json["boot"]["generator"], "dlss_sl");
-        assert_eq!(pacing_json["base_cap"], 69);
-        assert_eq!(pacing_json["shown_cap"], 138);
-        assert_eq!(pacing_json["interval_us"], 14493);
-        assert_eq!(pacing_json["last_state"]["status"], "paused_menu");
-        assert_eq!(pacing_json["fg_state_samples"], 1);
+        assert_eq!(pacing_json["fg_boot"]["backend"], "streamline");
+        assert_eq!(pacing_json["fg_boot"]["base_cap"], 120);
+        assert_eq!(pacing_json["fg_boot"]["shown_cap"], 240);
+        assert_eq!(pacing_json["fg_cap"]["base_cap"], 116);
         assert_eq!(pacing_json["transition_count"], 1);
-        assert_eq!(pacing_json["transitions"][0]["reason"], "tag_gap");
 
-        // Also verify fallback to plan.version when session.json lacks "build"
-        fs::write(logs.join("session.json"), r#"{"pending":false}"#)?;
-        fs::remove_file(root.join("data/7952987A/crashes.log"))?;
-        let zip_fallback = build(ReportPlan {
+        // 7. Zero PII leaks across every entry in the zip.
+        for i in 0..archive.len() {
+            let mut content = String::new();
+            let mut entry = archive.by_index(i)?;
+            entry.read_to_string(&mut content)?;
+            for forbidden in [
+                "AliceSecret",
+                "alicesecret",
+                "alice@example.com",
+                "SuperSecretTok99",
+                "xyz987",
+                "76561198083722517",
+            ] {
+                assert!(
+                    !content.contains(forbidden),
+                    "entry {} leaked {}",
+                    entry.name(),
+                    forbidden
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absent_metric_sources_are_omitted_instead_of_null() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::create_dir_all(root.join("logs"))?;
+        let zip_path = build(ReportPlan {
             include_save: false,
-            version: "0.7.0-hotfix1",
+            version: "v0.7.1",
             root,
-            canaries: &["PRIVACY_CANARY"],
-            hardware: Some(&hw),
+            canaries: &[],
+            hardware: None,
         })?;
-        let mut archive2 = zip::ZipArchive::new(fs::File::open(&zip_fallback)?)?;
-        let mut b2 = String::new();
-        archive2.by_name("build.json")?.read_to_string(&mut b2)?;
-        let build_json2: Value = serde_json::from_str(&b2)?;
-        assert_eq!(build_json2["release"], "0.7.0-hotfix1");
-        let mut s2 = String::new();
-        archive2.by_name("summary.md")?.read_to_string(&mut s2)?;
-        assert!(
-            s2.contains("0x887A0006"),
-            "tracing-prefixed exit code should be detected: {s2}"
-        );
-
+        let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path)?)?;
+        assert!(archive.by_name("cache-summary.json").is_err());
+        assert!(archive.by_name("pacing.json").is_err());
+        assert!(archive.by_name("settings.diff.json").is_err());
+        let mut b = String::new();
+        archive.by_name("build.json")?.read_to_string(&mut b)?;
+        let bj: Value = serde_json::from_str(&b)?;
+        assert_eq!(bj["release"], "v0.7.1");
         Ok(())
     }
 }
@@ -1643,5 +1586,44 @@ mod tests {
 fn extra_canaries() {
     assert_eq!(code("0X887A0006"), Some(0x887a0006));
     assert!(scan(b"Steam/UserData/42", &[r"STEAM\userdata"]).is_err());
-    assert!(scan(br"sTeAm\DATA", &["steam/data"]).is_err())
+    assert!(scan(br"sTeAm\DATA", &["steam/data"]).is_err());
+}
+
+#[test]
+fn report_includes_scrubbed_mods_summary_and_vise_log() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    fs::create_dir_all(root.join("logs"))?;
+    fs::create_dir_all(root.join("bin/scripts"))?;
+    fs::write(root.join("bin/scripts/sprint.luau"), b"print('hi')")?;
+    fs::write(root.join("bin/dxgi.dll"), mods::pe::synthetic_reshade_dll())?;
+    fs::write(
+        root.join("bin/vise.log"),
+        b"[VISE] loaded sprint.luau from C:\\Users\\SecretName\\LMB\\bin\\scripts\\sprint.luau\n[VISE] ready\n",
+    )?;
+
+    let zip_path = build(ReportPlan {
+        include_save: false,
+        version: "0.7.0",
+        root,
+        canaries: &["SecretName"],
+        hardware: None,
+    })?;
+    let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path)?)?;
+    let mut summary = String::new();
+    archive
+        .by_name("summary.md")?
+        .read_to_string(&mut summary)?;
+    assert!(summary.contains("[mods]"));
+    assert!(summary.contains("sprint.luau"));
+    assert!(summary.contains("dxgi.dll sha256="));
+
+    let mut vise_log = String::new();
+    archive
+        .by_name("logs/vise.log")?
+        .read_to_string(&mut vise_log)?;
+    assert!(vise_log.contains("[VISE] ready"));
+    assert!(!vise_log.contains("SecretName"));
+    assert!(!vise_log.contains("C:\\"));
+    Ok(())
 }

@@ -21,9 +21,10 @@ pub enum FgHealth {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HudCorner {
-    #[default]
     TopLeft,
+    #[default]
     TopRight,
+    TopCenter,
     BottomLeft,
     BottomRight,
 }
@@ -40,6 +41,10 @@ impl HudCorner {
 
     pub fn is_right(self) -> bool {
         matches!(self, Self::TopRight | Self::BottomRight)
+    }
+
+    pub fn is_center(self) -> bool {
+        matches!(self, Self::TopCenter)
     }
 
     pub fn is_bottom(self) -> bool {
@@ -77,7 +82,7 @@ impl Default for PerfStatus {
             vram_total_gb: 0.0,
             ram_used_gb: 0.0,
             specs: Line::new(),
-            hud_corner: HudCorner::TopLeft,
+            hud_corner: HudCorner::TopRight,
         }
     }
 }

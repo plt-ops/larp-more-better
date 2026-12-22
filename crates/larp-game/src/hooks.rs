@@ -1222,6 +1222,18 @@ impl AudioMixUnlock {
     }
 }
 
+/// The per-partition TLAS create in the title's per-frame scene loop, for `LARP_TLAS_AUDIT=1`.
+/// At `site` (`call create`), `rcx` is the create description and `rdx` the scene's partition lists.
+#[derive(Debug, Clone, Copy)]
+pub struct TlasAudit {
+    pub site: usize,
+    pub create: usize,
+    pub scenes: usize,
+    pub scene_count: usize,
+    pub scene_stride: usize,
+    pub scene_partitions: usize,
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1324,6 +1336,10 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// The title's startup store that turns on dynamic BLAS compaction (`[0x840d8b1]`), with its
+    /// neighbours checked; `new` makes that one store a nop of its length under `LARP_GUT_DYN_COMPACTION=1`.
+    pub dyn_compaction: Option<Load>,
+    pub tlas_audit: Option<TlasAudit>,
     pub letterbox: Option<Letterbox>,
     /// The aim and high-speed spotmeter vignette blocks (`apps/larp` `hooks::aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
@@ -2123,6 +2139,25 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    dyn_compaction: Some(Load {
+        rva: 0xCC_552C,
+        old: &[
+            0x66, 0x89, 0x05, 0xD5, 0x85, 0x74, 0x07, 0x88, 0x1D, 0x77, 0x83, 0x74, 0x07, 0x88, 0x1D, 0x72, 0x83, 0x74,
+            0x07, 0xE8, 0x2C, 0x8A, 0x91, 0x00,
+        ],
+        new: &[
+            0x66, 0x89, 0x05, 0xD5, 0x85, 0x74, 0x07, 0x88, 0x1D, 0x77, 0x83, 0x74, 0x07, 0x66, 0x0F, 0x1F, 0x44, 0x00,
+            0x00, 0xE8, 0x2C, 0x8A, 0x91, 0x00,
+        ],
+    }),
+    tlas_audit: Some(TlasAudit {
+        site: 0x16E_FB58,
+        create: 0x4EE_1860,
+        scenes: 0x840_A500,
+        scene_count: 0x840_A4F4,
+        scene_stride: 0x460,
+        scene_partitions: 0x68,
+    }),
     letterbox: Some(Letterbox {
         // `vmovsd xmm2, [rip + 0x7facd92]` (0x1914932).
         before: (0x191_4932, &[0xc5, 0xfb, 0x10, 0x15, 0x92, 0xcd, 0xfa, 0x07]),
@@ -2657,6 +2692,27 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn the_dyn_compaction_gut_nops_only_the_dynamic_flag_store() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.dyn_compaction)
+            .expect("1.0.2.1 dyn_compaction entry");
+        let store_target = |at: usize| {
+            assert_eq!(l.old[at..at + 2], [0x88, 0x1D], "mov byte [rip+disp32], bl at {at}");
+            let disp = i32::from_le_bytes(l.old[at + 2..at + 6].try_into().unwrap());
+            (l.rva + at + 6).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(l.rva, 0xCC_552C);
+        assert_eq!(l.old.len(), l.new.len());
+        assert_eq!(store_target(7), 0x840_D8B0, "the static flag's store, kept");
+        assert_eq!(store_target(13), 0x840_D8B1, "the dynamic flag's store, gutted");
+        let changed: Vec<usize> = (0..l.old.len()).filter(|&i| l.old[i] != l.new[i]).collect();
+        assert_eq!(changed.first(), Some(&13));
+        assert!(changed.iter().all(|i| (13..19).contains(i)));
+        assert_eq!(l.new[13..19], [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00], "a 6-byte nop");
+        assert_eq!(l.old[19], 0xE8, "the call after the stores is kept whole");
     }
 
     /// The trap becomes `jmp short` back to the take's own empty return,
